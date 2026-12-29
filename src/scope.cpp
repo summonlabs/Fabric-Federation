@@ -15,6 +15,15 @@ void sort_unique(std::vector<T>& items) {
   items.erase(std::unique(items.begin(), items.end()), items.end());
 }
 
+// True when the items are sorted and free of duplicates, so that they can be
+// encoded as they are.
+template <class T>
+bool is_canonical(const std::vector<T>& items) {
+  return std::adjacent_find(items.begin(), items.end(), [](const T& a, const T& b) {
+           return !(a < b);
+         }) == items.end();
+}
+
 }  // namespace
 
 std::string_view to_string(AuthorityVerb verb) noexcept {
@@ -182,6 +191,12 @@ std::vector<ScopeGrant> intersect_grants(const std::vector<ScopeGrant>& left,
 }
 
 Status encode_grants(Writer& writer, const std::vector<ScopeGrant>& grants, std::size_t max_count) {
+  // The encoding is that of the set: insertion order cannot reach the bytes.
+  if (!is_canonical(grants)) {
+    std::vector<ScopeGrant> sorted = grants;
+    canonicalize_grants(sorted);
+    return encode_grants(writer, sorted, max_count);
+  }
   Status status = writer.count(grants.size(), max_count);
   if (!status.ok()) {
     return status;
@@ -316,6 +331,11 @@ void canonicalize_terms(std::vector<DelegationTerms>& terms) { sort_unique(terms
 
 Status encode_terms(Writer& writer, const std::vector<DelegationTerms>& terms,
                     std::size_t max_count) {
+  if (!is_canonical(terms)) {
+    std::vector<DelegationTerms> sorted = terms;
+    canonicalize_terms(sorted);
+    return encode_terms(writer, sorted, max_count);
+  }
   Status status = writer.count(terms.size(), max_count);
   if (!status.ok()) {
     return status;
@@ -503,16 +523,16 @@ ScopeClass ScopeCatalog::classify(const ScopeId& scope, bool& known) const {
     known = false;
     return ScopeClass::Federation;
   }
-  if (const ScopeDescriptor* descriptor = find(scope)) {
-    known = true;
-    return descriptor->scope_class;
-  }
   // Everything under the member's own domain namespace is local authority. This
-  // is a structural rule, not a name heuristic: the federation never has a
-  // catalogue entry under this prefix.
+  // is a structural rule, not a name heuristic, so it comes before the entries:
+  // no catalogue entry can turn a member's own domain into federation authority.
   if (scope.str().size() > 7 && scope.str().compare(0, 7, "domain.") == 0) {
     known = true;
     return ScopeClass::Local;
+  }
+  if (const ScopeDescriptor* descriptor = find(scope)) {
+    known = true;
+    return descriptor->scope_class;
   }
   known = false;
   return ScopeClass::Federation;

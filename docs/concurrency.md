@@ -11,18 +11,22 @@ was performed rather than leaving it implicit.
 | `Impl::mutex` | evidence set, leases, observations, replay ledger, logical clock, incarnation, journal | a store operation is in progress |
 | `Impl::sockets_mutex` | the weak references to live connection sockets | the registry is being read or updated |
 | `Impl::queue_mutex` | the pending-connection queue | the queue is being read or updated |
+| `Impl::lifecycle_mutex` | the transition between started and stopped | `start()` or `stop()` runs |
 
 ## Lock order
 
 `queue_mutex` and `sockets_mutex` are **never** held at the same time as `mutex`. The
 code is written so that every path either takes the state mutex or a connection lock, never
 both, which makes lock inversion structurally impossible rather than merely unlikely.
+`lifecycle_mutex` is taken first and only by `start()` and `stop()`, never by a worker or by
+the accept thread, so the threads that `stop()` joins never wait for it.
 
 ## Findings and the rules that follow
 
 * **Self-deadlock / re-entry.** There is no path that takes `mutex` twice.
-  `FederationCoordinator::handle_message` holds no lock and calls the public operations,
-  which each take `mutex` once for the duration of the operation.
+  `FederationCoordinator::handle_message` calls the public operations without holding a lock,
+  and they each take `mutex` once for the duration of the operation. Where an answer needs
+  two facts of one state, it copies both under `mutex` and releases it before it writes.
 * **Read → write upgrade.** There is no reader/writer lock and no upgrade path; every
   operation takes the one mutex exclusively. Readers of `state()` therefore observe either
   the state before or the state after a concurrent submission, never a mix.
@@ -41,8 +45,9 @@ both, which makes lock inversion structurally impossible rather than merely unli
 * **Iterator/reference invalidation.** Derived collections are built locally and moved into
   the state once; nothing holds a reference into a container that is concurrently mutated.
   The evaluator copies the member record it needs before it uses it.
-* **Stale completion.** A worker that finishes after `stop()` began simply finds an empty
-  queue and exits; there is no shared completion state to go stale.
+* **Stale completion.** A worker that finishes after `stop()` began exits without taking
+  another connection, and one that has just taken a connection finds the stop flag set when
+  it registers the socket; there is no shared completion state to go stale.
 * **Resource leaks.** Sockets are RAII; the journal is closed in `stop()` and in the
   destructor; the worker vector is cleared after joining; the pending queue is cleared after
   the workers exit. Every failure path in `spawn`/`accept` closes what it opened.

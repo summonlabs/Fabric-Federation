@@ -19,8 +19,21 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "fabric_federation/client.hpp"
 #include "fabric_federation/control.hpp"
+#include "fabric_federation/net.hpp"
 #include "fabric_federation/process.hpp"
 #include "test_harness.hpp"
 
@@ -28,13 +41,24 @@ using namespace fabric_federation;
 
 namespace {
 
+// The number of this process. Two runs of this program at the same time must
+// not meet each other's daemons or files.
+std::uint32_t process_number() {
+#if defined(_WIN32)
+  return static_cast<std::uint32_t>(::GetCurrentProcessId());
+#else
+  return static_cast<std::uint32_t>(::getpid());
+#endif
+}
+
 struct Scratch {
   std::filesystem::path directory;
 
   Scratch() {
     static std::atomic<unsigned long long> counter{0};
     directory = std::filesystem::temp_directory_path() /
-                ("ffed-multiprocess-" + std::to_string(counter.fetch_add(1)));
+                ("ffed-multiprocess-" + std::to_string(process_number()) + "-" +
+                 std::to_string(counter.fetch_add(1)));
     std::error_code error;
     std::filesystem::remove_all(directory, error);
     std::filesystem::create_directories(directory, error);
@@ -62,7 +86,19 @@ std::uint16_t second_line_as_port(const std::string& content) {
 
 // Ports are chosen by the test so that the parent knows where to talk; the
 // protocol ports stay ephemeral and are read from the readiness files.
-std::atomic<std::uint16_t> g_port_base{24000};
+// Three free ports in a row, below the ones the system hands out by itself.
+std::uint16_t next_free_ports() {
+  static std::uint32_t place = process_number() / 4u * 97u;
+  for (;;) {
+    const auto base = static_cast<std::uint16_t>(24000u + place++ % 8000u * 3u);
+    const auto first = Listener::bind_loopback(base, 1);
+    const auto second = Listener::bind_loopback(static_cast<std::uint16_t>(base + 1), 1);
+    const auto third = Listener::bind_loopback(static_cast<std::uint16_t>(base + 2), 1);
+    if (first.has_value() && second.has_value() && third.has_value()) {
+      return base;
+    }
+  }
+}
 
 struct Cluster {
   Scratch* scratch = nullptr;
@@ -238,7 +274,7 @@ Cluster make_cluster(Scratch& scratch, const std::string& tag,
       "gen=1;delegated=federation.route.advertise:mutate:shared;"
       "retained=domain.mp.control:administer;caps=federation.protocol.v1:1:known";
   cluster.journal = scratch.file("federation-" + tag + ".fedjournal");
-  cluster.coordinator_control = g_port_base.fetch_add(3);
+  cluster.coordinator_control = next_free_ports();
   cluster.sponsor_control = cluster.coordinator_control + 1;
   cluster.candidate_control = cluster.coordinator_control + 2;
   return cluster;

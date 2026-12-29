@@ -17,19 +17,22 @@ build/release/benchmarks/ffed_bench_transport
 
 ## State derivation and canonical digest
 
-`ffed_bench_state_digest` builds a federation of N members through the full multi-party
-join, then derives the whole state and computes the canonical digest 20 times per size.
+`ffed_bench_state_digest` lets 1, 4, 16, 64 and 128 members join a founder through the full
+multi-party join, then derives the whole state and computes the canonical digest 20 times per size.
 Derivation is a full recomputation by design, so this is the honest cost of the
 determinism guarantee: the digest is a pure function of the accepted evidence set, not an
 incremental counter.
 
 | Members | Artefacts | Operations | Total | Per operation |
 | --- | --- | --- | --- | --- |
-| 1 | 6 | 20 | 5.477 ms | 273.860 µs |
-| 4 | 18 | 20 | 14.701 ms | 735.050 µs |
-| 16 | 66 | 20 | 46.972 ms | 2 348.600 µs |
-| 64 | 258 | 20 | 172.576 ms | 8 628.775 µs |
-| 128 | 514 | 20 | 329.422 ms | 16 471.120 µs |
+| 2 | 7 | 20 | 4.367 ms | 218.365 µs |
+| 5 | 22 | 20 | 13.229 ms | 661.435 µs |
+| 17 | 82 | 20 | 49.003 ms | 2 450.130 µs |
+| 65 | 322 | 20 | 174.060 ms | 8 703.005 µs |
+| 129 | 642 | 20 | 350.252 ms | 17 512.625 µs |
+
+This table was measured again on Windows 11 (10.0.26300) when the evidence began to hold the
+admission record of every member.
 
 The cost grows with the number of members because the derived state covers every member's
 lifecycle, authority, conflicts and provenance, and every call recomputes all of it.

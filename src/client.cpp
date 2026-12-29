@@ -87,9 +87,22 @@ Result<Message> CoordinatorClient::exchange(MessageType request_type, const Writ
   std::lock_guard<std::mutex> lock(mutex_);
   const Status status = write_message(socket_, request_type, payload.span());
   if (!status.ok()) {
+    // A payload above the bound is refused before anything is sent. After every
+    // other failure a part of the request may already be on its way.
+    if (status.code() != ErrorCode::BoundsExceeded) {
+      const Status closed = socket_.close();
+      (void)closed;
+    }
     return status;
   }
-  return read_message(socket_);
+  auto response = read_message(socket_);
+  if (!response.has_value()) {
+    // What is left of this answer must not be read as the answer to the next
+    // request.
+    const Status closed = socket_.close();
+    (void)closed;
+  }
+  return response;
 }
 
 Result<DigestResponse> CoordinatorClient::query_digest() {

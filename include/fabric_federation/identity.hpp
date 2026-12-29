@@ -139,18 +139,6 @@ struct MemberIdentity {
   }
 };
 
-// Detailed identity comparison used by the authority evaluator and by the
-// explanation it produces.
-enum class IdentityMismatch : std::uint8_t {
-  None = 0,
-  Member,
-  Domain,
-  Generation,
-  Incarnation,
-  Constitution,
-  Node,
-};
-
 [[nodiscard]] FFED_API std::string_view to_string(IdentityMismatch mismatch) noexcept;
 [[nodiscard]] FFED_API IdentityMismatch compare_identities(const MemberIdentity& expected,
                                                            const MemberIdentity& presented) noexcept;

@@ -37,6 +37,8 @@ It deliberately does **not** cover:
 * the number of artefacts applied, rejected or de-duplicated — those are coordinator
   bookkeeping, and the number of decision records a coordinator accumulates depends on the
   order evidence arrived;
+* whether and when a coordinator wrote its admission and activation records, and which of
+  those records the evidence does not support;
 * operational counters such as connection and protocol-error counts.
 
 Covering them would make the digest order-dependent, which would defeat its purpose.

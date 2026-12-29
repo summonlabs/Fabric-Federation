@@ -27,14 +27,20 @@ namespace {
 
 #if defined(_WIN32)
 std::string quote_argument(const std::string& value) {
+  // Backslashes are literal except in front of a quote, where each of them
+  // has to be doubled.
   std::string out = "\"";
+  std::size_t backslashes = 0;
   for (const char c : value) {
-    if (c == '"') {
-      out.append("\\\"");
-    } else {
-      out.push_back(c);
+    if (c == '\\') {
+      ++backslashes;
+      continue;
     }
+    out.append(c == '"' ? backslashes * 2 + 1 : backslashes, '\\');
+    backslashes = 0;
+    out.push_back(c);
   }
+  out.append(backslashes * 2, '\\');
   out.push_back('"');
   return out;
 }
@@ -96,10 +102,12 @@ Result<ChildProcess> ChildProcess::spawn(const ProcessSpec& spec) {
   HANDLE stderr_handle = nullptr;
   const auto open_redirect = [&](const std::string& path, HANDLE& out) -> bool {
     if (path.empty()) {
-      return true;
+      out = ::CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    } else {
+      out = ::CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
     }
-    out = ::CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, nullptr);
     return out != INVALID_HANDLE_VALUE;
   };
   if (!open_redirect(spec.stdout_path, stdout_handle) ||
@@ -217,7 +225,10 @@ Result<int> ChildProcess::wait() {
     return Status::make(ErrorCode::NotInitialized, "process has no pid");
   }
   int status = 0;
-  const pid_t result = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+  pid_t result = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+  while (result < 0 && errno == EINTR) {
+    result = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+  }
   if (result < 0) {
     return Status::make(ErrorCode::Internal, std::string("waitpid failed: ") + std::strerror(errno));
   }
@@ -236,13 +247,14 @@ Status ChildProcess::terminate_now() {
     return Status::success();
   }
   if (!::TerminateProcess(static_cast<HANDLE>(handle_), 1)) {
-    return Status::make(ErrorCode::Internal,
-                        "TerminateProcess failed with error " + std::to_string(::GetLastError()));
+    const DWORD error = ::GetLastError();
+    // A process that has already ended cannot be terminated, and needs not be.
+    if (::WaitForSingleObject(static_cast<HANDLE>(handle_), 0) != WAIT_OBJECT_0) {
+      return Status::make(ErrorCode::Internal,
+                          "TerminateProcess failed with error " + std::to_string(error));
+    }
   }
-  ::WaitForSingleObject(static_cast<HANDLE>(handle_), INFINITE);
-  waited_ = true;
-  exit_code_ = 1;
-  return Status::success();
+  return wait().status();
 #else
   if (pid_ == 0) {
     return Status::make(ErrorCode::NotInitialized, "process has no pid");
@@ -254,9 +266,11 @@ Status ChildProcess::terminate_now() {
     return Status::make(ErrorCode::Internal, std::string("kill failed: ") + std::strerror(errno));
   }
   int status = 0;
-  ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+  while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {
+  }
   waited_ = true;
-  exit_code_ = 1;
+  // A process that ended before the signal reached it keeps its own exit code.
+  exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
   return Status::success();
 #endif
 }

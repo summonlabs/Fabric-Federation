@@ -2,7 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 #include "common.hpp"
 
-#include <sstream>
+#include <cstdio>
 
 #include "fabric_federation/json.hpp"
 #include "fabric_federation/text.hpp"
@@ -66,26 +66,146 @@ std::vector<std::string> Arguments::get_all(std::string_view name) const {
 }
 
 std::uint64_t Arguments::get_u64(std::string_view name, std::uint64_t fallback) const {
-  const std::string text = get(name);
+  // check_arguments() has already refused a value that is not a number.
+  std::uint64_t value = 0;
+  return parse_number(get(name), 0, 0xffffffffffffffffull, value) ? value : fallback;
+}
+
+bool parse_number(std::string_view text, std::uint64_t minimum, std::uint64_t maximum,
+                  std::uint64_t& out) {
   if (text.empty()) {
-    return fallback;
+    return false;
   }
   std::uint64_t value = 0;
   for (const char c : text) {
     if (c < '0' || c > '9') {
-      return fallback;
+      return false;
     }
-    if (value > (0xffffffffffffffffull - static_cast<std::uint64_t>(c - '0')) / 10ull) {
-      return fallback;
+    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (0xffffffffffffffffull - digit) / 10ull) {
+      return false;
     }
-    value = value * 10ull + static_cast<std::uint64_t>(c - '0');
+    value = value * 10ull + digit;
   }
-  return value;
+  if (value < minimum || value > maximum) {
+    return false;
+  }
+  out = value;
+  return true;
 }
+
+fabric_federation::Status check_arguments(const Arguments& arguments,
+                                          const std::vector<OptionRule>& rules,
+                                          std::size_t words) {
+  using namespace fabric_federation;
+  std::vector<std::string_view> seen;
+  for (std::size_t i = words; i < arguments.raw.size(); ++i) {
+    const std::string& word = arguments.raw[i];
+    const OptionRule* rule = nullptr;
+    for (const OptionRule& candidate : rules) {
+      if (candidate.name == word) {
+        rule = &candidate;
+      }
+    }
+    if (rule == nullptr) {
+      return Status::make(ErrorCode::InvalidArgument,
+                          (word.rfind("-", 0) == 0 ? "unknown option " : "unexpected word ") +
+                              word);
+    }
+    for (const std::string_view earlier : seen) {
+      if (earlier == rule->name) {
+        return Status::make(ErrorCode::InvalidArgument, word + " is given more than once");
+      }
+    }
+    seen.push_back(rule->name);
+    if (rule->kind == OptionKind::Flag) {
+      continue;
+    }
+    ++i;
+    if (i == arguments.raw.size() || arguments.raw[i].rfind("--", 0) == 0) {
+      return Status::make(ErrorCode::InvalidArgument, word + " needs a value");
+    }
+    std::uint64_t value = 0;
+    if (rule->kind == OptionKind::Number &&
+        !parse_number(arguments.raw[i], rule->minimum, rule->maximum, value)) {
+      return Status::make(ErrorCode::InvalidArgument,
+                          word + " takes a number from " + std::to_string(rule->minimum) + " to " +
+                              std::to_string(rule->maximum) + ", not '" + arguments.raw[i] + "'");
+    }
+  }
+  return Status::success();
+}
+
+bool next_number(std::istringstream& stream, std::uint64_t& out, bool& present) {
+  std::string word;
+  present = static_cast<bool>(stream >> word);
+  return present && parse_number(word, 0, 0xffffffffffffffffull, out);
+}
+
+bool command_ends(std::istringstream& stream) {
+  std::string word;
+  return !(stream >> word);
+}
+
+void serve_operator_channel(fabric_federation::Listener& listener, std::atomic<bool>& stopping,
+                            const std::function<std::string(const std::string&)>& answer) {
+  using namespace fabric_federation;
+  // The longest command: a frame of the protocol could not carry more either.
+  constexpr std::size_t kMaxCommandBytes = kMaxFramePayloadBytes;
+  const auto send = [](Socket& socket, const std::string& response) {
+    return socket
+        .send_all(std::span<const std::byte>(reinterpret_cast<const std::byte*>(response.data()),
+                                             response.size()))
+        .ok();
+  };
+  std::size_t consecutive_failures = 0;
+  while (!stopping.load()) {
+    auto accepted = listener.accept();
+    if (!accepted.has_value()) {
+      // An operator that went away before it was accepted does not end the
+      // daemon. A listener that only fails does.
+      if (++consecutive_failures > 64) {
+        break;
+      }
+      continue;
+    }
+    consecutive_failures = 0;
+    Socket socket = std::move(accepted.value());
+    std::string buffer;
+    std::byte chunk[512];
+    bool open = true;
+    while (open && !stopping.load()) {
+      auto read = socket.recv_some(std::span<std::byte>(chunk, sizeof(chunk)));
+      if (!read.has_value() || read.value() == 0) {
+        break;
+      }
+      buffer.append(reinterpret_cast<const char*>(chunk), read.value());
+      std::size_t newline = buffer.find('\n');
+      while (newline != std::string::npos && open && !stopping.load()) {
+        const std::string line = buffer.substr(0, newline);
+        buffer.erase(0, newline + 1);
+        open = send(socket, answer(line)) || stopping.load();
+        newline = buffer.find('\n');
+      }
+      if (open && buffer.size() > kMaxCommandBytes) {
+        open = false;
+        const bool told = send(socket, "ERR the command is too long\n");
+        (void)told;
+      }
+    }
+    const Status closed = socket.shutdown_send();
+    (void)closed;
+  }
+}
+
+bool output_written() { return std::fflush(stdout) == 0 && std::ferror(stdout) == 0; }
 
 Arguments parse_arguments(int argc, char* argv[], int first) {
   Arguments arguments;
   for (int i = first; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--") {
+      break;
+    }
     arguments.raw.emplace_back(argv[i]);
   }
   return arguments;
@@ -138,7 +258,7 @@ fabric_federation::Result<std::vector<fabric_federation::DelegationTerms>> parse
       continue;
     }
     const std::vector<std::string> parts = split(trimmed, ':');
-    if (parts.size() < 3) {
+    if (parts.size() < 3 || parts.size() > 5) {
       return Status::make(ErrorCode::InvalidArgument,
                           "delegation terms are written scope:verb:mode[:weight[:not_after]]");
     }
@@ -173,11 +293,8 @@ fabric_federation::Result<std::vector<fabric_federation::DelegationTerms>> parse
     }
     if (parts.size() > 4 && !parts[4].empty()) {
       std::uint64_t ticks = 0;
-      for (const char c : parts[4]) {
-        if (c < '0' || c > '9') {
-          return Status::make(ErrorCode::InvalidArgument, "not_after must be a tick count");
-        }
-        ticks = ticks * 10ull + static_cast<std::uint64_t>(c - '0');
+      if (!parse_number(parts[4], 0, 0xffffffffffffffffull, ticks)) {
+        return Status::make(ErrorCode::InvalidArgument, "not_after must be a tick count");
       }
       term.not_after = Tick(ticks);
     }
@@ -200,9 +317,10 @@ fabric_federation::Result<std::vector<fabric_federation::CapabilityStatement>> p
       continue;
     }
     const std::vector<std::string> parts = split(trimmed, ':');
-    if (parts.size() < 2) {
+    if (parts.size() < 2 || parts.size() > 3 ||
+        (parts.size() == 3 && parts[2] != "known" && parts[2] != "unknown")) {
       return Status::make(ErrorCode::InvalidArgument,
-                          "a capability is written capability:version[:known]");
+                          "a capability is written capability:version[:known|:unknown]");
     }
     auto capability = CapabilityId::parse(parts[0]);
     if (!capability.has_value()) {
@@ -211,14 +329,9 @@ fabric_federation::Result<std::vector<fabric_federation::CapabilityStatement>> p
     CapabilityStatement statement;
     statement.capability = std::move(capability.value());
     std::uint64_t version = 0;
-    for (const char c : parts[1]) {
-      if (c < '0' || c > '9') {
-        return Status::make(ErrorCode::InvalidArgument, "capability version must be numeric");
-      }
-      version = version * 10ull + static_cast<std::uint64_t>(c - '0');
-      if (version > 0xffffffffull) {
-        return Status::make(ErrorCode::OutOfRange, "capability version is out of range");
-      }
+    if (!parse_number(parts[1], 0, 0xffffffffull, version)) {
+      return Status::make(ErrorCode::InvalidArgument,
+                          "capability version must be a number of 32 bits");
     }
     statement.version = static_cast<std::uint32_t>(version);
     statement.evidence = EvidenceState::Unknown;
@@ -245,6 +358,7 @@ fabric_federation::Result<fabric_federation::MemberConstitution> parse_constitut
   constitution.software_patch = static_cast<std::uint32_t>(kVersionPatch);
   constitution.description = "member fabric domain";
 
+  std::vector<std::string> fields;
   for (const std::string& item : split(spec, ';')) {
     const std::string trimmed = trim(item);
     if (trimmed.empty()) {
@@ -257,13 +371,17 @@ fabric_federation::Result<fabric_federation::MemberConstitution> parse_constitut
     }
     const std::string name = trim(trimmed.substr(0, equals));
     const std::string value = trim(trimmed.substr(equals + 1));
+    for (const std::string& earlier : fields) {
+      if (earlier == name) {
+        return Status::make(ErrorCode::InvalidArgument,
+                            "constitution field " + name + " is given more than once");
+      }
+    }
+    fields.push_back(name);
     if (name == "gen") {
       std::uint64_t generation = 0;
-      for (const char c : value) {
-        if (c < '0' || c > '9') {
-          return Status::make(ErrorCode::InvalidArgument, "generation must be numeric");
-        }
-        generation = generation * 10ull + static_cast<std::uint64_t>(c - '0');
+      if (!parse_number(value, 1, 0xffffffffffffffffull, generation)) {
+        return Status::make(ErrorCode::InvalidArgument, "generation must be a number from 1");
       }
       constitution.generation = Generation(generation);
     } else if (name == "caps") {

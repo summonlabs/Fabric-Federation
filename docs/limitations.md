@@ -33,9 +33,12 @@ This list is part of the deliverable. Anything here is **not implemented** and i
   a winner by recency, by identity order, or by any other implicit rule.
 * **Cross-federation composition.** One process serves one federation. Federations of
   federations are not modelled.
-* **Arbitrary member counts and unbounded evidence.** Every bound in
-  `include/fabric_federation/bounds.hpp` is real and enforced. The runtime is designed for
-  federations of tens to hundreds of members, not thousands.
+* **Arbitrary member counts and unbounded evidence.** The bounds in
+  `include/fabric_federation/bounds.hpp` are real and enforced, except
+  `kMaxPendingRequests`, `kMaxReplayEntriesPerMember`, `kMaxRecoveredArtifacts`,
+  `kMaxRecoveryDiagnostics` and `kMaxSnapshotBytes`, which this version defines and does not
+  use. The runtime is designed for federations of tens to hundreds of members, not
+  thousands.
 
 ## Hardware and protocol claims
 

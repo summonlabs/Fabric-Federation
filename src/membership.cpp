@@ -38,6 +38,20 @@ Contribution make_contribution(const Artifact& artifact, ContributionRole role,
   return contribution;
 }
 
+// A proposal somebody else filed for the member, with what the evidence says
+// about it.
+struct SponsoredProposal {
+  const Artifact* artifact = nullptr;
+  Digest constitution;
+  // The member consented to exactly this constitution.
+  bool accepted = false;
+  std::vector<MemberId> endorsers;
+  MultiPartyAssessment assessment;
+};
+
+// An epoch that was left out means the first one.
+Epoch stated_epoch(Epoch epoch) { return epoch.is_zero() ? Epoch(1) : epoch; }
+
 }  // namespace
 
 MultiPartyAssessment assess_multi_party(const MemberId& candidate, const MemberId& proposer,
@@ -150,16 +164,27 @@ MembershipDerivation derive_membership(const MemberId& member,
     }
   }
 
+  // Walked in the order of the evidence identifiers, so that nothing below can
+  // depend on the order in which the caller holds the artefacts.
+  std::vector<const Artifact*> ordered;
+  ordered.reserve(member_artifacts.size());
+  for (const Artifact& artifact : member_artifacts) {
+    ordered.push_back(&artifact);
+  }
+  std::sort(ordered.begin(), ordered.end(), [](const Artifact* a, const Artifact* b) {
+    return a->envelope.evidence < b->envelope.evidence;
+  });
+
   // ---- 1. determine the current lineage -----------------------------------
   // A lineage only advances past a slot that the member itself closed with a
   // leave notice. A third party cannot bump another member's lineage.
   std::set<std::uint64_t> leave_lineages;
   std::set<std::uint64_t> present_lineages;
-  for (const Artifact& artifact : member_artifacts) {
-    present_lineages.insert(artifact.body.lineage.value());
-    if (artifact.envelope.kind == ArtifactKind::MembershipLeave &&
-        artifact.envelope.issuer.member == member) {
-      leave_lineages.insert(artifact.body.lineage.value());
+  for (const Artifact* artifact : ordered) {
+    present_lineages.insert(artifact->body.lineage.value());
+    if (artifact->envelope.kind == ArtifactKind::MembershipLeave &&
+        artifact->envelope.issuer.member == member) {
+      leave_lineages.insert(artifact->body.lineage.value());
     }
   }
   std::uint64_t lineage = 0;
@@ -185,44 +210,55 @@ MembershipDerivation derive_membership(const MemberId& member,
   std::vector<const Artifact*> withdrawals;
   std::size_t superseded = 0;
 
-  for (const Artifact& artifact : member_artifacts) {
-    if (artifact.body.lineage.value() != lineage) {
-      ++superseded;
+  for (const Artifact* artifact : ordered) {
+    if (artifact->body.lineage.value() != lineage) {
+      // How many decision records a coordinator wrote for an earlier lineage
+      // depends on the order the evidence arrived, so they are not counted.
+      if (artifact->envelope.kind != ArtifactKind::MembershipAdmission &&
+          artifact->envelope.kind != ArtifactKind::MembershipActivation) {
+        ++superseded;
+      }
       continue;
     }
-    switch (artifact.envelope.kind) {
+    switch (artifact->envelope.kind) {
       case ArtifactKind::MembershipProposal:
-        proposals.push_back(&artifact);
+        proposals.push_back(artifact);
         break;
       case ArtifactKind::MembershipAcceptance:
-        acceptances.push_back(&artifact);
+        acceptances.push_back(artifact);
         break;
       case ArtifactKind::MembershipEndorsement:
-        endorsements.push_back(&artifact);
+        endorsements.push_back(artifact);
         break;
       case ArtifactKind::MembershipAdmission:
-        admissions.push_back(&artifact);
+        admissions.push_back(artifact);
         break;
       case ArtifactKind::MembershipActivation:
-        activations.push_back(&artifact);
+        activations.push_back(artifact);
         break;
       case ArtifactKind::MemberReattestation:
-        reattestations.push_back(&artifact);
+        // Only the member itself can declare its identity.
+        if (artifact->envelope.issuer.member == member) {
+          reattestations.push_back(artifact);
+        }
         break;
       case ArtifactKind::MembershipLeave:
-        leaves.push_back(&artifact);
+        // Only the member itself can leave.
+        if (artifact->envelope.issuer.member == member) {
+          leaves.push_back(artifact);
+        }
         break;
       case ArtifactKind::MembershipFence:
-        fences.push_back(&artifact);
+        fences.push_back(artifact);
         break;
       case ArtifactKind::MembershipRetirement:
-        retirements.push_back(&artifact);
+        retirements.push_back(artifact);
         break;
       case ArtifactKind::DelegationDeclaration:
-        delegations.push_back(&artifact);
+        delegations.push_back(artifact);
         break;
       case ArtifactKind::DelegationWithdrawal:
-        withdrawals.push_back(&artifact);
+        withdrawals.push_back(artifact);
         break;
       default:
         break;
@@ -245,95 +281,189 @@ MembershipDerivation derive_membership(const MemberId& member,
   facts.has_leave = !leaves.empty();
   facts.has_fence = !fences.empty();
   facts.has_retirement = !retirements.empty();
-  facts.has_reattestation = !reattestations.empty();
 
-  // ---- 3. declared constitution -------------------------------------------
-  // The proposal names the identity the candidate is being admitted as. When
-  // several proposals disagree, the disagreement is a conflict and nothing is
-  // admitted; the runtime does not pick a winner by recency.
+  // ---- 3. the operative proposal ------------------------------------------
   // A member cannot sponsor its own admission, so a self-proposal can never be
   // the operative one. It is recorded as evidence and set aside, which keeps a
   // member from denying itself admission by filing one alongside a legitimate
   // sponsor's proposal.
-  {
-    std::vector<const Artifact*> sponsored;
-    for (const Artifact* candidate : proposals) {
-      if (candidate->envelope.issuer.member == member) {
-        Reason reason;
-        reason.code = ReasonCode::MultiPartySelfProposalRejected;
-        reason.detail = "a self-proposal was recorded but cannot admit anyone";
-        facts.reasons.push_back(std::move(reason));
+  std::vector<SponsoredProposal> sponsored;
+  for (const Artifact* candidate : proposals) {
+    if (candidate->envelope.issuer.member == member) {
+      Reason reason;
+      reason.code = ReasonCode::MultiPartySelfProposalRejected;
+      reason.detail = "a self-proposal was recorded but cannot admit anyone";
+      facts.reasons.push_back(std::move(reason));
+      continue;
+    }
+    SponsoredProposal entry;
+    entry.artifact = candidate;
+    entry.constitution = candidate->body.declaration.constitution.digest();
+    for (const Artifact* consent : acceptances) {
+      if (consent->envelope.issuer.member == member &&
+          consent->body.declared_identity.constitution == entry.constitution) {
+        entry.accepted = true;
+        break;
+      }
+    }
+    sponsored.push_back(std::move(entry));
+  }
+
+  // A member is never conscripted: once it consented to a constitution, a
+  // proposal it did not consent to cannot displace that one. Among the
+  // proposals left the highest generation wins, so a member that re-consents at
+  // a new generation supersedes its earlier declaration in the same lineage.
+  std::vector<SponsoredProposal> operative;
+  const bool any_accepted =
+      std::any_of(sponsored.begin(), sponsored.end(),
+                  [](const SponsoredProposal& entry) { return entry.accepted; });
+  for (const SponsoredProposal& entry : sponsored) {
+    if (any_accepted && !entry.accepted) {
+      continue;
+    }
+    const Generation generation = entry.artifact->body.declaration.constitution.generation;
+    if (!operative.empty()) {
+      const Generation held =
+          operative.front().artifact->body.declaration.constitution.generation;
+      if (generation < held) {
         continue;
       }
-      sponsored.push_back(candidate);
-    }
-    proposals = std::move(sponsored);
-  }
-  if (!proposals.empty()) {
-    std::vector<const Artifact*> sorted_proposals = proposals;
-    // The highest generation wins: a member that re-consents at a new
-    // generation supersedes its earlier declaration in the same lineage. Ties
-    // are broken by evidence identifier, never by arrival order.
-    std::sort(sorted_proposals.begin(), sorted_proposals.end(),
-              [](const Artifact* a, const Artifact* b) {
-                if (a->body.declaration.constitution.generation !=
-                    b->body.declaration.constitution.generation) {
-                  return b->body.declaration.constitution.generation <
-                         a->body.declaration.constitution.generation;
-                }
-                return a->envelope.evidence < b->envelope.evidence;
-              });
-    const Artifact* chosen = sorted_proposals.front();
-    facts.declaration = chosen->body.declaration;
-    for (const Artifact* other : sorted_proposals) {
-      if (other->body.declaration.constitution.digest() !=
-          chosen->body.declaration.constitution.digest()) {
-        ConflictRecord conflict;
-        conflict.grant = ScopeGrant{};
-        conflict.kind = ConflictKind::ConflictingIdentity;
-        conflict.claimants.push_back(chosen->envelope.issuer.member);
-        conflict.claimants.push_back(other->envelope.issuer.member);
-        conflict.detail = "two proposals declare different constitutions for the same member and "
-                          "generation";
-        facts.conflicts.push_back(std::move(conflict));
+      if (held < generation) {
+        operative.clear();
       }
     }
+    operative.push_back(entry);
+  }
+  // A member that consented to two constitutions of one generation contradicts
+  // itself. Nothing is admitted; the runtime does not pick a winner.
+  bool consent_contradicts = false;
+  for (const SponsoredProposal& entry : operative) {
+    if (entry.accepted && entry.constitution != operative.front().constitution) {
+      consent_contradicts = true;
+    }
+  }
+
+  const SponsoredProposal* chosen = nullptr;
+  bool admission_valid = false;
+  Epoch admission_epoch;
+  for (SponsoredProposal& entry : operative) {
+    const MemberId& proposer = entry.artifact->envelope.issuer.member;
+    // Endorsements count only from other established members, and only when they
+    // attest the same constitution.
+    std::map<MemberId, Epoch> endorsed_at;
+    for (const Artifact* candidate : endorsements) {
+      const MemberId& endorser = candidate->envelope.issuer.member;
+      if (endorser == member || endorser == proposer ||
+          candidate->body.declared_identity.constitution != entry.constitution ||
+          !contains(context.established_members, endorser)) {
+        continue;
+      }
+      const Epoch epoch = stated_epoch(candidate->body.epoch);
+      const auto known = endorsed_at.find(endorser);
+      if (known == endorsed_at.end()) {
+        endorsed_at[endorser] = epoch;
+        entry.endorsers.push_back(endorser);
+      } else if (epoch < known->second) {
+        known->second = epoch;
+      }
+    }
+    sort_unique(entry.endorsers);
+    entry.assessment =
+        assess_multi_party(member, proposer, contains(context.established_members, proposer),
+                           entry.endorsers, policy, false);
+    if (!entry.assessment.satisfied || !entry.accepted || consent_contradicts) {
+      continue;
+    }
+    // The epoch in which the evidence for this admission was first complete.
+    Epoch complete = stated_epoch(entry.artifact->body.epoch);
+    Epoch consent;
+    for (const Artifact* candidate : acceptances) {
+      if (candidate->envelope.issuer.member == member &&
+          candidate->body.declared_identity.constitution == entry.constitution) {
+        const Epoch epoch = stated_epoch(candidate->body.epoch);
+        if (consent.is_zero() || epoch < consent) {
+          consent = epoch;
+        }
+      }
+    }
+    complete = std::max(complete, consent);
+    std::vector<Epoch> endorsement_epochs;
+    for (const auto& endorsement : endorsed_at) {
+      endorsement_epochs.push_back(endorsement.second);
+    }
+    std::sort(endorsement_epochs.begin(), endorsement_epochs.end());
+    // The sponsor and the candidate are two of the distinct parties.
+    const std::size_t required =
+        std::max(policy.required_endorsements(), policy.required_distinct_parties() - 2);
+    if (required != 0 && required <= endorsement_epochs.size()) {
+      complete = std::max(complete, endorsement_epochs[required - 1]);
+    }
+    if (chosen == nullptr) {
+      chosen = &entry;
+      admission_valid = true;
+      admission_epoch = complete;
+    } else if (complete < admission_epoch) {
+      admission_epoch = complete;
+    }
+  }
+  if (chosen == nullptr && !bootstrap_member && !operative.empty()) {
+    chosen = &operative.front();
+  }
+  // The genesis record keeps the founder established: a proposal that does not
+  // satisfy the rules above admits nobody and takes nothing away either.
+  const bool by_genesis = chosen == nullptr && bootstrap_member;
+
+  // Proposals of one generation that declare different constitutions disagree.
+  // The disagreement is preserved, whichever of them the member consented to.
+  if (!operative.empty()) {
+    const SponsoredProposal& reference = chosen == nullptr ? operative.front() : *chosen;
+    for (const SponsoredProposal& other : sponsored) {
+      if (other.constitution == reference.constitution ||
+          other.artifact->body.declaration.constitution.generation !=
+              reference.artifact->body.declaration.constitution.generation) {
+        continue;
+      }
+      ConflictRecord conflict;
+      conflict.grant = ScopeGrant{};
+      conflict.kind = ConflictKind::ConflictingIdentity;
+      conflict.claimants.push_back(reference.artifact->envelope.issuer.member);
+      conflict.claimants.push_back(other.artifact->envelope.issuer.member);
+      conflict.detail = "two proposals declare different constitutions for the same member and "
+                        "generation";
+      facts.conflicts.push_back(std::move(conflict));
+    }
+  }
+
+  // ---- 4. consent, endorsement, identity ----------------------------------
+  // Set once the member itself declared an identity: by consent, by a
+  // re-attestation or, for the founder, in the genesis record.
+  bool self_declared = by_genesis;
+  if (chosen != nullptr) {
+    const Artifact* proposal = chosen->artifact;
+    facts.declaration = proposal->body.declaration;
     facts.admitted_identity = facts.declaration.identity();
     facts.current_identity = facts.admitted_identity;
-  }
 
-  // ---- 4. consent, endorsement, activation --------------------------------
-  if (!proposals.empty()) {
-    const Artifact* proposal = nullptr;
-    for (const Artifact* candidate : proposals) {
-      if (proposal == nullptr ||
-          proposal->body.declaration.constitution.generation <
-              candidate->body.declaration.constitution.generation ||
-          (proposal->body.declaration.constitution.generation ==
-               candidate->body.declaration.constitution.generation &&
-           candidate->envelope.evidence < proposal->envelope.evidence)) {
-        proposal = candidate;
-      }
-    }
-    const Digest proposed_constitution = proposal->body.declaration.constitution.digest();
-
+    // Of several acceptances the one of the latest run counts.
     const Artifact* acceptance = nullptr;
     for (const Artifact* candidate : acceptances) {
       if (candidate->envelope.issuer.member != member) {
         continue;
       }
-      if (candidate->body.declared_identity.constitution != proposed_constitution) {
+      if (candidate->body.declared_identity.constitution != chosen->constitution) {
         Reason reason;
         reason.code = ReasonCode::IdentityConstitutionStale;
         reason.detail = "an acceptance echoes a different constitution than the proposal";
         facts.reasons.push_back(std::move(reason));
         continue;
       }
-      if (acceptance == nullptr || candidate->envelope.evidence < acceptance->envelope.evidence) {
+      if (acceptance == nullptr ||
+          acceptance->body.declaration.incarnation < candidate->body.declaration.incarnation) {
         acceptance = candidate;
       }
     }
     if (acceptance != nullptr) {
+      self_declared = true;
       facts.has_acceptance = true;
       facts.acceptance_matches_declaration = true;
       facts.current_identity = acceptance->body.declaration.identity();
@@ -348,96 +478,80 @@ MembershipDerivation derive_membership(const MemberId& member,
       facts.reasons.push_back(std::move(reason));
     }
 
-    // Endorsements: only from other members, and only when they attest the same
-    // constitution.
-    std::vector<MemberId> endorsers;
+    facts.endorsers = chosen->endorsers;
+    facts.endorsement_count = facts.endorsers.size();
     for (const Artifact* candidate : endorsements) {
       if (candidate->envelope.issuer.member == member ||
           candidate->envelope.issuer.member == proposal->envelope.issuer.member) {
         continue;
       }
-      if (candidate->body.declared_identity.constitution != proposed_constitution) {
+      if (candidate->body.declared_identity.constitution != chosen->constitution) {
         continue;
       }
       // An endorsement only counts when the endorsing member is itself
       // established in this federation. An outsider's endorsement attests
       // nothing the federation can act on.
-      if (!contains(context.established_members, candidate->envelope.issuer.member)) {
+      const bool established =
+          contains(context.established_members, candidate->envelope.issuer.member);
+      if (!established) {
         Reason reason;
         reason.code = ReasonCode::MultiPartyEndorserNotActive;
         reason.detail = "an endorsement from " +
                         candidate->envelope.issuer.member.to_string() +
                         " was ignored because that member is not established in this federation";
         facts.reasons.push_back(std::move(reason));
-        continue;
       }
-      endorsers.push_back(candidate->envelope.issuer.member);
-    }
-    sort_unique(endorsers);
-    facts.endorsers = endorsers;
-    facts.endorsement_count = endorsers.size();
-    for (const Artifact* candidate : endorsements) {
-      if (candidate->envelope.issuer.member == member ||
-          candidate->envelope.issuer.member == proposal->envelope.issuer.member) {
-        continue;
-      }
-      if (candidate->body.declared_identity.constitution != proposed_constitution) {
-        continue;
-      }
-      MemberIdentity identity = candidate->body.declared_identity;
-      facts.contributions.push_back(make_contribution(
-          *candidate, ContributionRole::Endorser, identity,
-          contains(context.established_members, candidate->envelope.issuer.member)));
+      facts.contributions.push_back(make_contribution(*candidate, ContributionRole::Endorser,
+                                                     candidate->body.declared_identity,
+                                                     established));
     }
     facts.contributions.push_back(make_contribution(
         *proposal, ContributionRole::Proposer, proposal->body.declaration.identity(),
         contains(context.established_members, proposal->envelope.issuer.member)));
   }
 
-  // Re-attestation: the member's latest declaration of its own identity.
-  if (!reattestations.empty()) {
-    std::vector<const Artifact*> owned;
-    for (const Artifact* candidate : reattestations) {
-      if (candidate->envelope.issuer.member == member) {
-        owned.push_back(candidate);
-      }
+  // Re-attestation: the member's latest declaration of its own identity. The
+  // generation and then the incarnation decide, because both only ever grow: a
+  // superseded run that is still alive cannot take the identity back.
+  const Artifact* latest_reattestation = nullptr;
+  for (const Artifact* candidate : reattestations) {
+    if (latest_reattestation == nullptr) {
+      latest_reattestation = candidate;
+      continue;
     }
-    if (!owned.empty()) {
-      std::sort(owned.begin(), owned.end(), [](const Artifact* a, const Artifact* b) {
-        if (a->envelope.issuer.epoch != b->envelope.issuer.epoch) {
-          return a->envelope.issuer.epoch < b->envelope.issuer.epoch;
-        }
-        if (a->body.declaration.incarnation != b->body.declaration.incarnation) {
-          return a->body.declaration.incarnation < b->body.declaration.incarnation;
-        }
-        return a->envelope.evidence < b->envelope.evidence;
-      });
-      const Artifact* latest = owned.back();
-      facts.current_identity = latest->body.declared_identity;
-      facts.declaration = latest->body.declaration;
-      facts.contributions.push_back(make_contribution(*latest, ContributionRole::Candidate,
+    const MemberDeclaration& held = latest_reattestation->body.declaration;
+    const MemberDeclaration& next = candidate->body.declaration;
+    if (held.constitution.generation != next.constitution.generation) {
+      if (held.constitution.generation < next.constitution.generation) {
+        latest_reattestation = candidate;
+      }
+    } else if (held.incarnation != next.incarnation) {
+      if (held.incarnation < next.incarnation) {
+        latest_reattestation = candidate;
+      }
+    } else if (!(candidate->envelope.issuer.epoch < latest_reattestation->envelope.issuer.epoch)) {
+      latest_reattestation = candidate;
+    }
+  }
+  if (latest_reattestation != nullptr) {
+    const MemberIdentity declared = latest_reattestation->body.declaration.identity();
+    const bool superseded_by_consent =
+        self_declared &&
+        (declared.generation < facts.current_identity.generation ||
+         (declared.generation == facts.current_identity.generation &&
+          declared.incarnation < facts.current_identity.incarnation));
+    if (!superseded_by_consent) {
+      facts.current_identity = declared;
+      facts.declaration = latest_reattestation->body.declaration;
+      facts.contributions.push_back(make_contribution(*latest_reattestation,
+                                                     ContributionRole::Candidate,
                                                      facts.current_identity, true));
     }
   }
 
   // ---- 5. admission -------------------------------------------------------
-  bool admission_valid = false;
-  if (!proposals.empty()) {
-    const Artifact* proposal = nullptr;
-    for (const Artifact* candidate : proposals) {
-      if (proposal == nullptr ||
-          proposal->body.declaration.constitution.generation <
-              candidate->body.declaration.constitution.generation ||
-          (proposal->body.declaration.constitution.generation ==
-               candidate->body.declaration.constitution.generation &&
-           candidate->envelope.evidence < proposal->envelope.evidence)) {
-        proposal = candidate;
-      }
-    }
-    const MultiPartyAssessment multi = assess_multi_party(
-        member, proposal->envelope.issuer.member,
-        contains(context.established_members, proposal->envelope.issuer.member), facts.endorsers,
-        policy, false);
+  if (chosen != nullptr) {
+    const MultiPartyAssessment& multi = chosen->assessment;
     facts.distinct_parties = multi.distinct_parties;
     for (const Reason& reason : multi.reasons) {
       facts.reasons.push_back(reason);
@@ -448,21 +562,22 @@ MembershipDerivation derive_membership(const MemberId& member,
       reason.detail = "the candidate has not consented to the proposed constitution";
       facts.reasons.push_back(std::move(reason));
     }
-
-    const Artifact* admission = nullptr;
-    for (const Artifact* candidate : admissions) {
-      if (admission == nullptr || candidate->envelope.evidence < admission->envelope.evidence) {
-        admission = candidate;
-      }
+    if (consent_contradicts) {
+      Reason reason;
+      reason.code = ReasonCode::EvidenceConflicting;
+      reason.detail = "the candidate consented to different constitutions of one generation; none "
+                      "of them is admitted";
+      facts.reasons.push_back(std::move(reason));
     }
+
     // The admission digest is derived from the evidence that warrants the
     // admission, not from whichever coordinator record happens to exist, so it
     // is the same no matter when the record was issued.
     {
       Writer writer;
       Status encoded = writer.u64(facts.lineage.value());
-      if (encoded.ok() && proposal != nullptr) {
-        encoded = writer.digest(proposal->digest());
+      if (encoded.ok()) {
+        encoded = writer.digest(chosen->artifact->digest());
       }
       if (encoded.ok()) {
         encoded = writer.digest(facts.current_identity.constitution);
@@ -480,50 +595,16 @@ MembershipDerivation derive_membership(const MemberId& member,
       }
       facts.admission_digest = encoded.ok() ? writer.sha256() : Digest();
     }
-    // Admission is derived from the evidence itself. A coordinator admission
-    // record is an audit entry, not a source of authority, so the derived state
-    // does not depend on whether (or when) the record was written. That is what
-    // makes the canonical state permutation independent: the record set a
-    // coordinator accumulates depends on arrival order, the evidence set does
-    // not.
-    admission_valid = multi.satisfied && facts.acceptance_matches_declaration;
     if (!admission_valid) {
       Reason reason;
       reason.code = ReasonCode::MembershipProposedInsufficientEvidence;
       reason.detail = "the evidence does not yet satisfy the multi-party rules for admission";
       facts.reasons.push_back(std::move(reason));
     }
-    if (admission != nullptr) {
-      if (!admission_valid) {
-        facts.rejected_kinds.push_back(ArtifactKind::MembershipAdmission);
-        Reason reason;
-        reason.code = ReasonCode::ArtifactRejected;
-        reason.detail = "admission record rejected: the evidence does not satisfy the multi-party "
-                        "rules";
-        facts.reasons.push_back(std::move(reason));
-      } else if (admission->body.declared_identity.constitution !=
-                 facts.admitted_identity.constitution) {
-        // The record belongs to a superseded constitution. That is expected
-        // after a re-consent at a new generation, so it is recorded as stale
-        // evidence and does not overwrite the current admission.
-        Reason reason;
-        reason.code = ReasonCode::IdentityConstitutionStale;
-        reason.detail = "an admission record names a constitution that has since been superseded";
-        facts.reasons.push_back(std::move(reason));
-      } else {
-        facts.admitted_epoch = admission->body.epoch;
-      }
-    }
-    // The coordinator's record is recorded as a contribution when it exists,
-    // but admission itself is derived from the evidence above, so a null record
-    // is not an error.
-    if (admission != nullptr && admission_valid) {
-      facts.contributions.push_back(make_contribution(
-          *admission, ContributionRole::Coordinator, admission->body.declared_identity, true));
-    }
-  } else if (bootstrap_member) {
+  } else if (by_genesis) {
     // Bootstrap membership is established by the genesis record.
     admission_valid = true;
+    admission_epoch = Epoch(1);
     facts.distinct_parties = 1;
     Reason reason;
     reason.code = ReasonCode::MultiPartyBootstrapGenesis;
@@ -535,10 +616,27 @@ MembershipDerivation derive_membership(const MemberId& member,
                                                facts.declaration.constitution.digest(), Digest(),
                                                Epoch(1), true, "genesis founder"});
   }
+  if (admission_valid) {
+    facts.admitted_epoch = admission_epoch;
+  }
+  // Admission is derived from the evidence itself. A coordinator admission
+  // record is an audit entry, not a source of authority, so the derived state
+  // does not depend on whether (or when) the record was written. That is what
+  // makes the canonical state permutation independent: the record set a
+  // coordinator accumulates depends on arrival order, the evidence set does
+  // not. A record the evidence does not support is reported as rejected.
+  if (!admissions.empty() && !admission_valid) {
+    facts.rejected_kinds.push_back(ArtifactKind::MembershipAdmission);
+    Reason reason;
+    reason.code = ReasonCode::ArtifactRejected;
+    reason.detail = "the admission record of " + member.to_string() +
+                    " is rejected: the evidence does not satisfy the multi-party rules";
+    facts.rejected_records.push_back(std::move(reason));
+  }
 
   // ---- 6. fence order -----------------------------------------------------
   // Fencing is permitted from the coordinator and from the member itself. A
-  // fence is sticky: it is cleared only by an activation at a strictly greater
+  // fence is sticky: it is cleared only by fresh evidence of a strictly greater
   // epoch.
   Epoch fence_epoch;
   bool fenced = false;
@@ -548,26 +646,85 @@ MembershipDerivation derive_membership(const MemberId& member,
       // A fence issued by another member is not accepted.
       continue;
     }
-    if (!fenced || fence_epoch < candidate->body.epoch) {
+    const Epoch epoch = stated_epoch(candidate->body.epoch);
+    if (!fenced || fence_epoch < epoch) {
       fenced = true;
-      fence_epoch = candidate->body.epoch;
+      fence_epoch = epoch;
       facts.fence_reason = candidate->body.fence_reason;
     }
   }
   facts.fence_epoch = fence_epoch;
 
   // ---- 7. lifecycle -------------------------------------------------------
-  const Artifact* activation = nullptr;
-  for (const Artifact* candidate : activations) {
-    if (activation == nullptr || candidate->body.epoch > activation->body.epoch ||
-        (candidate->body.epoch == activation->body.epoch &&
-         candidate->envelope.evidence < activation->envelope.evidence)) {
-      activation = candidate;
+  // Whether the member is currently activated is derived from its own evidence:
+  // admission is established, and the identity it presents belongs to the
+  // current epoch. A member that has re-attested at the current epoch presents
+  // a current declaration; a member that has not is still presenting the
+  // identity it consented with, which is current as long as the federation's
+  // epoch has not moved past it. Evidence stamped with an epoch the federation
+  // has not reached does not count before that epoch.
+  if (admission_valid && !(context.current_epoch < admission_epoch)) {
+    facts.activation_epoch = admission_epoch;
+  }
+  bool reattested_now = false;
+  for (const Artifact* candidate : reattestations) {
+    if (candidate->body.declaration.incarnation != facts.current_identity.incarnation ||
+        candidate->body.declared_identity.constitution != facts.current_identity.constitution) {
+      continue;
+    }
+    const Epoch epoch = stated_epoch(candidate->body.epoch);
+    if (context.current_epoch < epoch) {
+      continue;
+    }
+    if (epoch == context.current_epoch) {
+      reattested_now = true;
+    }
+    if (!(epoch < facts.activation_epoch)) {
+      facts.activation_epoch = epoch;
+      facts.activation_tick = candidate->envelope.issuer.issued_at;
     }
   }
-  for (const Artifact* candidate : activations) {
-    if (candidate->body.declared_identity.incarnation != facts.current_identity.incarnation) {
-      facts.superseded_incarnations.push_back(candidate->body.declared_identity.incarnation);
+  facts.has_reattestation = reattested_now;
+  // The activation matches when the member is admitted and the identity it
+  // currently presents is the one it was admitted with.
+  facts.activation_matches_identity =
+      admission_valid &&
+      facts.current_identity.constitution == facts.admitted_identity.constitution;
+  facts.activation_at_current_epoch = facts.activation_epoch == context.current_epoch;
+  if (!admission_valid && reattestations.empty()) {
+    // Nothing was activated, so nothing is out of date.
+    facts.activation_at_current_epoch = true;
+  }
+  facts.generation_changed_since_admission =
+      !facts.admitted_identity.generation.is_zero() &&
+      facts.current_identity.generation != facts.admitted_identity.generation;
+
+  // Every run the member itself declared before the current one is fenced.
+  if (admission_valid) {
+    const auto supersede = [&facts](const MemberDeclaration& declared) {
+      if (declared.incarnation == facts.current_identity.incarnation) {
+        return;
+      }
+      if (declared.constitution.generation < facts.current_identity.generation ||
+          (declared.constitution.generation == facts.current_identity.generation &&
+           declared.incarnation < facts.current_identity.incarnation)) {
+        facts.superseded_incarnations.push_back(declared.incarnation);
+      }
+    };
+    if (bootstrap_member) {
+      for (const MemberDeclaration& declaration : context.bootstrap_declarations) {
+        if (declaration.constitution.member == member) {
+          supersede(declaration);
+        }
+      }
+    }
+    for (const Artifact* candidate : acceptances) {
+      if (candidate->envelope.issuer.member == member) {
+        supersede(candidate->body.declaration);
+      }
+    }
+    for (const Artifact* candidate : reattestations) {
+      supersede(candidate->body.declaration);
     }
   }
   std::sort(facts.superseded_incarnations.begin(), facts.superseded_incarnations.end());
@@ -575,37 +732,14 @@ MembershipDerivation derive_membership(const MemberId& member,
       std::unique(facts.superseded_incarnations.begin(), facts.superseded_incarnations.end()),
       facts.superseded_incarnations.end());
 
-  // Whether the member is currently activated is derived from its own evidence:
-  // admission is established, and the identity it presents belongs to the
-  // current epoch. A member that has re-attested at the current epoch presents
-  // a current declaration; a member that has not is still presenting the
-  // identity it consented with, which is current as long as the federation's
-  // epoch has not moved past it.
-  bool declaration_is_current = true;
-  if (activation != nullptr) {
-    facts.activation_epoch = activation->body.epoch;
-    facts.activation_tick = activation->envelope.issuer.issued_at;
-    declaration_is_current = activation->body.epoch == context.current_epoch;
-  } else {
-    declaration_is_current = true;
-  }
-  for (const Artifact* candidate : reattestations) {
-    if (candidate->envelope.issuer.member != member) {
-      continue;
+  // The coordinator asks which activation record is still missing.
+  bool activation_recorded = !context.activation_record_required;
+  for (const Artifact* candidate : activations) {
+    if (candidate->body.epoch == context.current_epoch &&
+        candidate->body.declared_identity.constitution == facts.current_identity.constitution) {
+      activation_recorded = true;
     }
-    facts.activation_epoch = candidate->body.epoch;
-    facts.activation_tick = candidate->envelope.issuer.issued_at;
-    declaration_is_current = candidate->body.epoch >= context.current_epoch;
   }
-  // The activation matches when the member is admitted and the identity it
-  // currently presents is the one it was admitted with.
-  facts.activation_matches_identity =
-      admission_valid &&
-      facts.current_identity.constitution == facts.admitted_identity.constitution;
-  facts.activation_at_current_epoch = declaration_is_current;
-  facts.generation_changed_since_admission =
-      !facts.admitted_identity.generation.is_zero() &&
-      facts.current_identity.generation != facts.admitted_identity.generation;
 
   if (facts.has_retirement) {
     derivation.lifecycle = MemberLifecycleState::Retired;
@@ -626,7 +760,7 @@ MembershipDerivation derive_membership(const MemberId& member,
     reason.code = ReasonCode::MembershipAbsent;
     reason.detail = "no proposal exists for this member in the current lineage";
     facts.reasons.push_back(std::move(reason));
-  } else if (fenced && (activation == nullptr || !(fence_epoch < activation->body.epoch))) {
+  } else if (fenced && !(admission_valid && fence_epoch < facts.activation_epoch)) {
     derivation.lifecycle = MemberLifecycleState::Fenced;
     Reason reason;
     reason.code = ReasonCode::MembershipFencedByOrder;
@@ -637,12 +771,6 @@ MembershipDerivation derive_membership(const MemberId& member,
     Reason reason;
     reason.code = ReasonCode::MembershipProposedInsufficientEvidence;
     reason.detail = "the proposal has not been admitted; no federation authority is held";
-    facts.reasons.push_back(std::move(reason));
-  } else if (activation == nullptr) {
-    derivation.lifecycle = MemberLifecycleState::Admitted;
-    Reason reason;
-    reason.code = ReasonCode::MembershipAdmittedPendingActivation;
-    reason.detail = "admitted but not yet activated at the current epoch";
     facts.reasons.push_back(std::move(reason));
   } else if (!facts.activation_matches_identity) {
     if (facts.generation_changed_since_admission && policy.reconsent_on_generation_change()) {
@@ -676,6 +804,12 @@ MembershipDerivation derive_membership(const MemberId& member,
     reason.detail = "the activation belongs to epoch " +
                     std::to_string(facts.activation_epoch.value()) + ", the federation is at epoch " +
                     std::to_string(context.current_epoch.value());
+    facts.reasons.push_back(std::move(reason));
+  } else if (!activation_recorded) {
+    derivation.lifecycle = MemberLifecycleState::Admitted;
+    Reason reason;
+    reason.code = ReasonCode::MembershipAdmittedPendingActivation;
+    reason.detail = "admitted but not yet activated at the current epoch";
     facts.reasons.push_back(std::move(reason));
   } else {
     bool degraded = false;
@@ -742,25 +876,45 @@ MembershipDerivation derive_membership(const MemberId& member,
   }
 
   // ---- 9. delegation terms and withdrawals --------------------------------
-  if (!delegations.empty()) {
-    const Artifact* latest = nullptr;
-    for (const Artifact* candidate : delegations) {
-      if (candidate->envelope.issuer.member != member) {
+  // The terms come from the constitution unless the member declared others for
+  // the generation it presents. The latest declaration counts; two declarations
+  // of the same instant grant only what both of them offer.
+  facts.delegated_terms = facts.declaration.constitution.delegated;
+  const Artifact* latest = nullptr;
+  for (const Artifact* candidate : delegations) {
+    if (candidate->envelope.issuer.member != member ||
+        candidate->body.declaration.constitution.generation !=
+            facts.current_identity.generation) {
+      continue;
+    }
+    const Provenance& next = candidate->envelope.issuer;
+    if (latest != nullptr) {
+      const Provenance& held = latest->envelope.issuer;
+      const bool same = held.epoch == next.epoch && held.incarnation == next.incarnation &&
+                        held.issued_at == next.issued_at;
+      if (same) {
+        std::vector<DelegationTerms> both;
+        for (const DelegationTerms& terms : facts.delegated_terms) {
+          if (std::find(candidate->body.delegated_terms.begin(),
+                        candidate->body.delegated_terms.end(),
+                        terms) != candidate->body.delegated_terms.end()) {
+            both.push_back(terms);
+          }
+        }
+        facts.delegated_terms = std::move(both);
         continue;
       }
-      if (latest == nullptr || latest->envelope.issuer.epoch < candidate->envelope.issuer.epoch ||
-          (latest->envelope.issuer.epoch == candidate->envelope.issuer.epoch &&
-           candidate->envelope.evidence < latest->envelope.evidence)) {
-        latest = candidate;
+      const bool newer =
+          held.epoch != next.epoch
+              ? held.epoch < next.epoch
+              : (held.incarnation != next.incarnation ? held.incarnation < next.incarnation
+                                                      : held.issued_at < next.issued_at);
+      if (!newer) {
+        continue;
       }
     }
-    if (latest != nullptr) {
-      facts.delegated_terms = latest->body.delegated_terms;
-    } else {
-      facts.delegated_terms = facts.declaration.constitution.delegated;
-    }
-  } else if (!facts.declaration.constitution.delegated.empty()) {
-    facts.delegated_terms = facts.declaration.constitution.delegated;
+    latest = candidate;
+    facts.delegated_terms = candidate->body.delegated_terms;
   }
   for (const Artifact* candidate : withdrawals) {
     if (candidate->envelope.issuer.member != member) {

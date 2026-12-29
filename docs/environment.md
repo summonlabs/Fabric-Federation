@@ -68,7 +68,7 @@ cmake --preset debug   && cmake --build --preset debug   && ctest --preset debug
 cmake --preset asan    && cmake --build --preset asan    && ctest --preset asan
 ```
 
-The AddressSanitizer configuration runs the same nine suites; because every state
+The AddressSanitizer configuration runs the same suites; because every state
 derivation, allocation and lock path is instrumented, the concurrency suite takes roughly
 an order of magnitude longer there than in Release. It is not shortened: the runs complete
 naturally.

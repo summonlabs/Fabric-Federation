@@ -162,9 +162,9 @@ struct FederationGenesis {
 };
 
 // The body of an artefact. One structure carries every field any artefact kind
-// can use; validate_artifact_body() rejects an artefact that sets a field its
-// kind does not define, so the encoding stays canonical and an out-of-place
-// field cannot be smuggled through.
+// can use. The body digest covers all of them. The derivation reads only the
+// fields the kind defines, and the clock only from records the coordinator
+// issued, so an out-of-place field has no effect.
 struct ArtifactBody {
   // ---- declarations -------------------------------------------------------
   MemberDeclaration declaration;

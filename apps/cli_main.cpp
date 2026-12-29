@@ -52,6 +52,53 @@ bool parse_connection(const ffed::app::Arguments& arguments, Connection& out) {
   return true;
 }
 
+// Reads the question of `explain`. The epoch is the one of the coordinator when
+// the command line names none.
+bool parse_question(const ffed::app::Arguments& arguments, const Connection& connection,
+                    AuthorityRequest& request) {
+  auto member = MemberId::parse(arguments.get("--member"));
+  auto domain = FabricDomainId::parse(arguments.get("--domain"));
+  auto scope = ScopeId::parse(arguments.get("--scope"));
+  if (!member.has_value() || !domain.has_value() || !scope.has_value()) {
+    std::fprintf(stderr, "ffed-cli: --member, --domain and --scope are required\n");
+    return false;
+  }
+  AuthorityVerb verb = AuthorityVerb::Observe;
+  if (!parse_verb(arguments.get("--verb", "observe"), verb)) {
+    std::fprintf(stderr, "ffed-cli: unknown verb\n");
+    return false;
+  }
+  request.id = RequestId::random();
+  request.federation = connection.federation;
+  request.epoch_seen = Epoch(arguments.get_u64("--epoch", 0));
+  request.actor.member = member.value();
+  request.actor.domain = domain.value();
+  request.actor.generation = Generation(arguments.get_u64("--generation", 1));
+  request.actor.incarnation = Incarnation(arguments.get_u64("--incarnation", 1));
+  const std::string digest_text = arguments.get("--digest");
+  if (arguments.has("--digest")) {
+    auto digest = Digest::from_hex(digest_text);
+    if (!digest.has_value()) {
+      std::fprintf(stderr, "ffed-cli: --digest must be 64 lowercase hex digits\n");
+      return false;
+    }
+    request.actor.constitution = digest.value();
+  }
+  request.actor.node = NodeId::derive(member.value().to_string(), 1);
+  request.requested.scope = std::move(scope.value());
+  request.requested.verb = verb;
+  const std::string lease_text = arguments.get("--lease");
+  if (arguments.has("--lease")) {
+    auto lease = LeaseId::parse(lease_text);
+    if (!lease.has_value()) {
+      std::fprintf(stderr, "ffed-cli: the lease identifier is malformed\n");
+      return false;
+    }
+    request.lease = lease.value();
+  }
+  return true;
+}
+
 std::string outcome_line(const CoordinatorStats& stats) {
   std::ostringstream out;
   out << "state_digest=" << stats.state_digest.to_hex() << "\n"
@@ -74,17 +121,81 @@ std::string outcome_line(const CoordinatorStats& stats) {
 }
 
 int run_remote(const ffed::app::Arguments& arguments) {
+  using ffed::app::OptionKind;
+  constexpr std::uint64_t kAnyNumber = 0xffffffffffffffffull;
+  // The command is the first word, or the value of --command.
+  const bool named_first = !arguments.raw.empty() && arguments.raw[0].rfind("-", 0) != 0;
+  const std::string command = named_first ? arguments.raw[0] : arguments.get("--command");
+  std::vector<ffed::app::OptionRule> rules = {
+      {"--federation"}, {"--host"}, {"--port", OptionKind::Number, 1, 65535}};
+  if (!named_first) {
+    rules.push_back({"--command"});
+  }
+  if (command == "status" || command == "digest" || command == "stats" || command == "state" ||
+      command == "members") {
+    rules.push_back({"--json", OptionKind::Flag});
+  } else if (command == "explain") {
+    rules.insert(rules.end(), {{"--json", OptionKind::Flag},
+                               {"--member"},
+                               {"--domain"},
+                               {"--scope"},
+                               {"--verb"},
+                               {"--epoch", OptionKind::Number, 0, kAnyNumber},
+                               {"--generation", OptionKind::Number, 0, kAnyNumber},
+                               {"--incarnation", OptionKind::Number, 0, kAnyNumber},
+                               {"--digest"},
+                               {"--lease"}});
+  } else if (command == "fence") {
+    rules.insert(rules.end(), {{"--member"}, {"--reason"}});
+  } else if (command == "advance-epoch") {
+    rules.insert(rules.end(), {{"--epoch", OptionKind::Number, 1, kAnyNumber}, {"--reason"}});
+  } else if (command == "reconcile") {
+    rules.push_back({"--epoch", OptionKind::Number, 1, kAnyNumber});
+  } else if (command == "advance-time") {
+    rules.push_back({"--tick", OptionKind::Number, 1, kAnyNumber});
+  } else if (command == "retire") {
+    std::fprintf(stderr, "ffed-cli: retire is issued by the coordinator control channel\n");
+    return 2;
+  } else if (command != "leases" && command != "artifacts") {
+    std::fprintf(stderr,
+                 "ffed-cli: unknown command '%s' (status, state, members, explain, leases, "
+                 "artifacts, fence, advance-epoch, reconcile, advance-time, demo, permutation)\n",
+                 command.c_str());
+    return 2;
+  }
+  const Status known = ffed::app::check_arguments(arguments, rules, named_first ? 1 : 0);
+  if (!known.ok()) {
+    std::fprintf(stderr, "ffed-cli: %s\n", known.message().c_str());
+    return 2;
+  }
   Connection connection;
   if (!parse_connection(arguments, connection)) {
     return 2;
   }
+  AuthorityRequest request;
+  if (command == "explain" && !parse_question(arguments, connection, request)) {
+    return 2;
+  }
+  const auto member = MemberId::parse(arguments.get("--member"));
+  if (command == "fence" && !member.has_value()) {
+    std::fprintf(stderr, "ffed-cli: --member is required and must be a valid identifier\n");
+    return 2;
+  }
+  if ((command == "advance-epoch" || command == "reconcile") && !arguments.has("--epoch")) {
+    std::fprintf(stderr, "ffed-cli: --epoch is required\n");
+    return 2;
+  }
+  if (command == "advance-time" && !arguments.has("--tick")) {
+    std::fprintf(stderr, "ffed-cli: --tick is required\n");
+    return 2;
+  }
+
   auto client = CoordinatorClient::connect(connection.endpoint, connection.federation,
                                            connection.node, Incarnation(1));
   if (!client.has_value()) {
     std::fprintf(stderr, "ffed-cli: %s\n", client.status().to_string().c_str());
     return 1;
   }
-  const std::string command = arguments.get("--command", arguments.raw.empty() ? "" : arguments.raw[0]);
   const bool json = arguments.has("--json");
 
   if (command == "status" || command == "digest" || command == "stats") {
@@ -136,6 +247,9 @@ int run_remote(const ffed::app::Arguments& arguments) {
     plain.partition_state = stats.value().partition_state;
     plain.reconciling = stats.value().reconciling;
     plain.transport = stats.value().transport;
+    // The welcome is what says these two; the counters do not carry them.
+    plain.coordinator_incarnation = client.value().welcome().coordinator_incarnation;
+    plain.durable = client.value().welcome().detail == "durable";
     std::printf("%s", outcome_line(plain).c_str());
     return 0;
   }
@@ -156,44 +270,8 @@ int run_remote(const ffed::app::Arguments& arguments) {
   }
 
   if (command == "explain") {
-    AuthorityRequest request;
-    auto member = MemberId::parse(arguments.get("--member"));
-    auto domain = FabricDomainId::parse(arguments.get("--domain"));
-    auto scope = ScopeId::parse(arguments.get("--scope"));
-    if (!member.has_value() || !domain.has_value() || !scope.has_value()) {
-      std::fprintf(stderr, "ffed-cli: --member, --domain and --scope are required\n");
-      return 2;
-    }
-    AuthorityVerb verb = AuthorityVerb::Observe;
-    if (!parse_verb(arguments.get("--verb", "observe"), verb)) {
-      std::fprintf(stderr, "ffed-cli: unknown verb\n");
-      return 2;
-    }
-    request.id = RequestId::random();
-    request.federation = connection.federation;
-    request.epoch_seen = Epoch(arguments.get_u64("--epoch", client.value().welcome().epoch.value()));
-    request.actor.member = member.value();
-    request.actor.domain = domain.value();
-    request.actor.generation = Generation(arguments.get_u64("--generation", 1));
-    request.actor.incarnation = Incarnation(arguments.get_u64("--incarnation", 1));
-    const std::string digest_text = arguments.get("--digest");
-    if (!digest_text.empty()) {
-      auto digest = Digest::from_hex(digest_text);
-      if (!digest.has_value()) {
-        std::fprintf(stderr, "ffed-cli: --digest must be 64 lowercase hex digits\n");
-        return 2;
-      }
-      request.actor.constitution = digest.value();
-    }
-    request.actor.node = NodeId::derive(member.value().to_string(), 1);
-    request.requested.scope = std::move(scope.value());
-    request.requested.verb = verb;
-    const std::string lease_text = arguments.get("--lease");
-    if (!lease_text.empty()) {
-      auto lease = LeaseId::parse(lease_text);
-      if (lease.has_value()) {
-        request.lease = lease.value();
-      }
+    if (!arguments.has("--epoch")) {
+      request.epoch_seen = client.value().welcome().epoch;
     }
     auto decision = client.value().query_authority(request);
     if (!decision.has_value()) {
@@ -219,21 +297,10 @@ int run_remote(const ffed::app::Arguments& arguments) {
     return 0;
   }
 
-  if (command == "fence" || command == "retire") {
-    auto member = MemberId::parse(arguments.get("--member"));
-    if (!member.has_value()) {
-      std::fprintf(stderr, "ffed-cli: --member is required\n");
-      return 2;
-    }
-    auto response = command == "fence"
-                        ? client.value().fence_member(member.value(), Lineage(),
-                                                      ReasonCode::MembershipFencedByOrder,
-                                                      arguments.get("--reason", "operator fence"))
-                        : client.value().advance_epoch(Epoch(), ReasonCode::EvidenceUnknown, "");
-    if (command == "retire") {
-      std::fprintf(stderr, "ffed-cli: retire is issued by the coordinator control channel\n");
-      return 2;
-    }
+  if (command == "fence") {
+    auto response = client.value().fence_member(member.value(), Lineage(),
+                                                ReasonCode::MembershipFencedByOrder,
+                                                arguments.get("--reason", "operator fence"));
     if (!response.has_value()) {
       std::fprintf(stderr, "ffed-cli: %s\n", response.status().to_string().c_str());
       return 1;
@@ -244,10 +311,6 @@ int run_remote(const ffed::app::Arguments& arguments) {
 
   if (command == "advance-epoch") {
     const std::uint64_t epoch = arguments.get_u64("--epoch", 0);
-    if (epoch == 0) {
-      std::fprintf(stderr, "ffed-cli: --epoch is required\n");
-      return 2;
-    }
     auto response = client.value().advance_epoch(
         Epoch(epoch), ReasonCode::PartitionSplitSuspendsGlobalMutation,
         arguments.get("--reason", "operator requested re-constitution"));
@@ -295,10 +358,6 @@ int run_remote(const ffed::app::Arguments& arguments) {
     return 0;
   }
 
-  std::fprintf(stderr,
-               "ffed-cli: unknown command '%s' (status, state, members, explain, leases, "
-               "artifacts, fence, advance-epoch, reconcile, advance-time, demo, permutation)\n",
-               command.c_str());
   return 2;
 }
 
@@ -380,35 +439,19 @@ Artifact build_artifact(const FederationId& federation, ArtifactKind kind,
   return artifact;
 }
 
-Result<MemberObservation> probe_local(MemberId observer, Incarnation incarnation, Epoch epoch,
-                                      Tick tick, const std::vector<MemberId>& peers,
-                                      const std::vector<Incarnation>& peer_incarnations,
-                                      const std::vector<bool>& reachable) {
-  MemberObservation observation;
-  observation.observer = observer;
-  observation.observer_incarnation = incarnation;
-  observation.epoch = epoch;
-  observation.recorded_at = tick;
-  for (std::size_t i = 0; i < peers.size(); ++i) {
-    PeerObservation entry;
-    entry.peer = peers[i];
-    entry.observed_at = tick;
-    if (i < reachable.size() && reachable[i]) {
-      entry.state = ReachabilityState::Reachable;
-      entry.peer_incarnation = peer_incarnations[i];
-      entry.detail = "mutually confirmed over loopback TCP";
-    } else {
-      entry.state = ReachabilityState::Unreachable;
-      entry.detail = "connection refused";
-    }
-    observation.peers.push_back(std::move(entry));
+// Prints one answer of the demo. False when the question was not answered, or
+// was not answered the way the model promises.
+bool print_decision(const char* label, const Result<AuthorityDecision>& decision,
+                    Outcome expected) {
+  if (!decision.has_value()) {
+    std::fprintf(stderr, "ffed-cli demo: %s: %s\n", label,
+                 decision.status().to_string().c_str());
+    return false;
   }
-  return observation;
-}
-
-void print_decision(const char* label, const AuthorityDecision& decision) {
-  std::printf("  %-34s %-14s %s\n", label, std::string(to_string(decision.outcome)).c_str(),
-              decision.explanation.summary.c_str());
+  std::printf("  %-34s %-14s %s\n", label,
+              std::string(to_string(decision.value().outcome)).c_str(),
+              decision.value().explanation.summary.c_str());
+  return decision.value().outcome == expected;
 }
 
 }  // namespace
@@ -416,6 +459,12 @@ void print_decision(const char* label, const AuthorityDecision& decision) {
 namespace {
 
 int run_demo(const ffed::app::Arguments& arguments) {
+  const Status known =
+      ffed::app::check_arguments(arguments, {{"--seed", ffed::app::OptionKind::Number}}, 1);
+  if (!known.ok()) {
+    std::fprintf(stderr, "ffed-cli demo: %s\n", known.message().c_str());
+    return 2;
+  }
   const std::uint64_t seed = arguments.get_u64("--seed", 20260101);
   const FederationId federation = FederationId::derive("ffed-demo", seed);
   const NodeId coordinator_node = NodeId::derive("ffed-demo-coordinator", 1);
@@ -618,6 +667,7 @@ int run_demo(const ffed::app::Arguments& arguments) {
     }
   }
 
+  bool as_promised = true;
   // Delegation conflict: two members hold the same exclusive grant.
   std::printf("\nauthority questions\n");
   const ScopeGrant advertise{ScopeId::parse("federation.route.advertise").value(),
@@ -625,13 +675,9 @@ int run_demo(const ffed::app::Arguments& arguments) {
   const ScopeGrant delegation{ScopeId::parse("federation.delegation.grant").value(),
                               AuthorityVerb::Mutate};
   auto without_lease = member_b->request_authority(advertise, LeaseId());
-  if (without_lease.has_value()) {
-    print_decision("advertise without a lease", without_lease.value());
-  }
+  as_promised &= print_decision("advertise without a lease", without_lease, Outcome::Refused);
   auto conflicted = member_c->request_authority(delegation, LeaseId());
-  if (conflicted.has_value()) {
-    print_decision("conflicting exclusive grant", conflicted.value());
-  }
+  as_promised &= print_decision("conflicting exclusive grant", conflicted, Outcome::Conflicting);
 
   LeaseRequest lease_request;
   lease_request.holder = b.member;
@@ -644,15 +690,14 @@ int run_demo(const ffed::app::Arguments& arguments) {
     return 1;
   }
   auto with_lease = member_b->request_authority(advertise, lease.value().id);
-  if (with_lease.has_value()) {
-    print_decision("advertise with a valid lease", with_lease.value());
-  }
+  as_promised &= print_decision("advertise with a valid lease", with_lease, Outcome::Granted);
 
   // Local authority is decided by the member and never depends on the
   // federation.
   const AuthorityDecision local =
       member_b->evaluate_local(ScopeGrant{ScopeId::parse("domain.one.control").value(),
                                           AuthorityVerb::Administer});
+  as_promised &= local.outcome == Outcome::Granted;
   std::printf("  %-34s %-14s %s\n", "retained local authority",
               std::string(to_string(local.outcome)).c_str(), local.explanation.summary.c_str());
 
@@ -680,9 +725,7 @@ int run_demo(const ffed::app::Arguments& arguments) {
     }
   }
   auto during_split = member_b->request_authority(advertise, lease.value().id);
-  if (during_split.has_value()) {
-    print_decision("advertise during a split", during_split.value());
-  }
+  as_promised &= print_decision("advertise during a split", during_split, Outcome::Fenced);
 
   std::printf("\nrecovery\n");
   const Epoch recovery_epoch(epoch.value() + 1);
@@ -705,9 +748,7 @@ int run_demo(const ffed::app::Arguments& arguments) {
   std::printf("  %s: %s\n", member_c->constitution().member.to_string().c_str(),
               probe_all(member_c.get(), {member_founder.get(), member_b.get()}).c_str());
   auto still_reconciling = member_b->request_authority(advertise, lease.value().id);
-  if (still_reconciling.has_value()) {
-    print_decision("advertise while reconciling", still_reconciling.value());
-  }
+  as_promised &= print_decision("advertise while reconciling", still_reconciling, Outcome::Fenced);
   // Every active member re-attests at the new epoch. The founder is included:
   // re-attestation is what lets a member be re-activated after an epoch change.
   auto reattest_founder = member_founder->reattest();
@@ -735,13 +776,9 @@ int run_demo(const ffed::app::Arguments& arguments) {
     return 1;
   }
   auto after_recovery = member_b->request_authority(advertise, renewed.value().id);
-  if (after_recovery.has_value()) {
-    print_decision("advertise after recovery", after_recovery.value());
-  }
+  as_promised &= print_decision("advertise after recovery", after_recovery, Outcome::Granted);
   auto stale_lease = member_b->request_authority(advertise, lease.value().id);
-  if (stale_lease.has_value()) {
-    print_decision("pre-partition lease after recovery", stale_lease.value());
-  }
+  as_promised &= print_decision("pre-partition lease after recovery", stale_lease, Outcome::Stale);
 
   const CoordinatorStats stats = coordinator->stats();
   std::printf("\ncanonical state digest %s\n", stats.state_digest.to_hex().c_str());
@@ -758,17 +795,26 @@ int run_demo(const ffed::app::Arguments& arguments) {
   const Status detach_c = member_c->detach();
   (void)detach_c;
   const Status stopped = coordinator->stop();
-  return stopped.ok() ? 0 : 1;
+  if (!as_promised) {
+    std::fprintf(stderr, "ffed-cli demo: a question was not answered as the model promises\n");
+  }
+  return stopped.ok() && as_promised ? 0 : 1;
 }
 
 int run_permutation(const ffed::app::Arguments& arguments) {
+  using ffed::app::OptionKind;
+  const Status known = ffed::app::check_arguments(arguments,
+                                                  {{"--seed", OptionKind::Number},
+                                                   {"--count", OptionKind::Number, 1, 64},
+                                                   {"--rounds", OptionKind::Number, 1, 512}},
+                                                  1);
+  if (!known.ok()) {
+    std::fprintf(stderr, "ffed-cli: %s\n", known.message().c_str());
+    return 2;
+  }
   const std::uint64_t seed = arguments.get_u64("--seed", fabric_federation::kDefaultSeed);
   const std::uint64_t count = arguments.get_u64("--count", 12);
   const std::uint64_t rounds = arguments.get_u64("--rounds", 24);
-  if (count == 0 || count > 64 || rounds == 0 || rounds > 512) {
-    std::fprintf(stderr, "ffed-cli: --count must be 1..64 and --rounds 1..512\n");
-    return 2;
-  }
   const FederationId federation = FederationId::derive("ffed-permutation", seed);
   const NodeId node = NodeId::derive("ffed-permutation-node", seed);
 
@@ -854,9 +900,9 @@ int run_permutation(const ffed::app::Arguments& arguments) {
 
 }  // namespace
 
+namespace {
 
-int main(int argc, char* argv[]) {
-  const ffed::app::Arguments arguments = ffed::app::parse_arguments(argc, argv);
+int run_command(const ffed::app::Arguments& arguments) {
   const std::string command = arguments.raw.empty() ? std::string() : arguments.raw[0];
   if (command.empty() || command == "--help" || command == "help") {
     std::printf(
@@ -882,6 +928,11 @@ int main(int argc, char* argv[]) {
         std::string(kVersionString).c_str(), transport_description().c_str());
     return command.empty() ? 2 : 0;
   }
+  if ((command == "version" || command == "transport") &&
+      !ffed::app::check_arguments(arguments, {}, 1).ok()) {
+    std::fprintf(stderr, "ffed-cli: %s takes no options\n", command.c_str());
+    return 2;
+  }
   if (command == "version") {
     std::printf("%s %s\n%s\n", std::string(kProductName).c_str(),
                 std::string(kVersionString).c_str(), transport_description().c_str());
@@ -898,4 +949,16 @@ int main(int argc, char* argv[]) {
     return run_permutation(arguments);
   }
   return run_remote(arguments);
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+  const int code = run_command(ffed::app::parse_arguments(argc, argv));
+  // An answer that could not be written was not given.
+  if (!ffed::app::output_written()) {
+    std::fprintf(stderr, "ffed-cli: the output could not be written\n");
+    return code == 0 ? 1 : code;
+  }
+  return code;
 }

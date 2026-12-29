@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -31,9 +33,11 @@ constexpr char kMagic[8] = {'F', 'F', 'E', 'D', 'J', 'R', 'N', 'L'};
 constexpr std::uint32_t kRecordTrailerMagicValue = 0x4a4e4452u;  // written little-endian
 constexpr std::uint16_t kRecordVersion = 1;
 
+#if defined(_WIN32)
 std::string windows_error_text(unsigned long code) {
   return "operating system error " + std::to_string(code);
 }
+#endif
 
 std::filesystem::path temporary_path_for(const std::filesystem::path& path) {
   std::filesystem::path temporary = path;
@@ -181,6 +185,9 @@ struct FileOps {
     const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(handle));
     while (done < size) {
       const ssize_t got = ::pread(fd, out + done, size - done, static_cast<off_t>(offset + done));
+      if (got < 0 && errno == EINTR) {
+        continue;
+      }
       if (got < 0) {
         error = "read failed";
         return false;
@@ -224,6 +231,9 @@ struct FileOps {
     const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(handle));
     while (done < size) {
       const ssize_t wrote = ::pwrite(fd, data + done, size - done, static_cast<off_t>(offset + done));
+      if (wrote < 0 && errno == EINTR) {
+        continue;
+      }
       if (wrote <= 0) {
         error = "write failed";
         return false;
@@ -293,6 +303,21 @@ struct FileOps {
 #endif
   }
 
+#if !defined(_WIN32)
+  // A new or renamed file is durable once its directory entry is.
+  static bool flush_directory(const std::filesystem::path& path, std::string& error) {
+    const std::filesystem::path parent = path.parent_path();
+    const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_CLOEXEC);
+    const bool flushed = directory >= 0 && ::fsync(directory) == 0;
+    if (directory >= 0) {
+      ::close(directory);
+    }
+    if (!flushed) {
+      error = "the directory cannot be flushed";
+    }
+    return flushed;
+  }
+#endif
   static void* open(const std::filesystem::path& path, bool read_only, bool create,
                     bool truncate_existing, std::string& error) {
 #if defined(_WIN32)
@@ -319,9 +344,19 @@ struct FileOps {
     } else if (create) {
       flags |= O_CREAT;
     }
-    const int fd = ::open(path.c_str(), flags, 0644);
+    int fd = ::open(path.c_str(), flags | O_CLOEXEC, 0644);
+    if (fd == 0) {
+      // A process without standard input gets descriptor 0, which as a handle
+      // would mean that nothing is open.
+      fd = ::fcntl(0, F_DUPFD_CLOEXEC, 1);
+      ::close(0);
+    }
     if (fd < 0) {
       error = "open failed";
+      return nullptr;
+    }
+    if (create && !flush_directory(path, error)) {
+      ::close(fd);
       return nullptr;
     }
     return reinterpret_cast<void*>(static_cast<std::intptr_t>(fd));
@@ -342,7 +377,7 @@ struct FileOps {
       error = "rename failed";
       return false;
     }
-    return true;
+    return flush_directory(to, error);
 #endif
   }
 };
@@ -378,6 +413,46 @@ std::vector<std::byte> make_record_bytes(const JournalRecord& record) {
   return bytes;
 }
 
+bool is_known_type(std::uint16_t value) noexcept {
+  return value >= static_cast<std::uint16_t>(JournalRecordType::FederationIdentity) &&
+         value <= static_cast<std::uint16_t>(JournalRecordType::EpochState);
+}
+
+// True when a complete, digest-verified record begins at `at`.
+bool verified_record_at(std::span<const std::byte> bytes, std::size_t at) {
+  constexpr std::size_t kOverhead = kJournalRecordHeaderBytes + Digest::kSize + 4;
+  if (bytes.size() - at < kOverhead) {
+    return false;
+  }
+  const std::size_t payload = load_u32_le(bytes.data() + at);
+  if (payload > bytes.size() - at - kOverhead) {
+    return false;
+  }
+  const std::size_t digest_offset = kJournalRecordHeaderBytes + payload;
+  if (load_u32_le(bytes.data() + at + digest_offset + Digest::kSize) != kRecordTrailerMagicValue) {
+    return false;
+  }
+  const Digest stored = Digest::from_bytes(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(bytes.data()) + at + digest_offset, Digest::kSize));
+  return stored == Sha256::hash(bytes.subspan(at, digest_offset));
+}
+
+// An append that was cut short leaves the beginning of one record. Where the
+// bytes reach a record end, or hold a whole record, nothing was cut short: the
+// length in front of them is damaged, and cutting there would drop history.
+bool is_damage_and_not_a_torn_tail(std::span<const std::byte> bytes) {
+  if (bytes.size() >= kJournalRecordHeaderBytes + Digest::kSize + 4 &&
+      load_u32_le(bytes.data() + bytes.size() - 4) == kRecordTrailerMagicValue) {
+    return true;
+  }
+  for (std::size_t at = 1; at < bytes.size(); ++at) {
+    if (verified_record_at(bytes, at)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 Result<Journal> Journal::open(const std::filesystem::path& path, JournalOpenMode mode,
@@ -394,7 +469,8 @@ Result<Journal> Journal::open(const std::filesystem::path& path, JournalOpenMode
   journal.handle_ = FileOps::open(path, read_only, mode != JournalOpenMode::ReadOnlyExisting,
                                   truncate_existing, error);
   if (journal.handle_ == nullptr) {
-    if (mode == JournalOpenMode::ReadOnlyExisting) {
+    std::error_code ignored;
+    if (mode == JournalOpenMode::ReadOnlyExisting && !std::filesystem::exists(path, ignored)) {
       return Status::make(ErrorCode::NotFound, "journal cannot be opened: " + error);
     }
     return Status::make(ErrorCode::IoError, "journal cannot be opened: " + error);
@@ -407,7 +483,7 @@ Result<Journal> Journal::open(const std::filesystem::path& path, JournalOpenMode
   }
   journal.recovery_.file_bytes = file_size;
 
-  if (truncate_existing || file_size == 0) {
+  if (truncate_existing || (file_size == 0 && !read_only)) {
     const std::vector<std::byte> header = make_header_bytes();
     if (!FileOps::truncate(journal.handle_, 0, error) ||
         !FileOps::write_at(journal.handle_, 0, header.data(), header.size(), error) ||
@@ -528,8 +604,27 @@ Result<Journal> Journal::open(const std::filesystem::path& path, JournalOpenMode
     const std::uint64_t total =
         static_cast<std::uint64_t>(payload_length) + kJournalRecordHeaderBytes + Digest::kSize + 4;
     if (file_size - offset < total) {
-      outcome = RecoveryOutcome::TornTailRecovered;
-      detail = "final record is incomplete";
+      std::vector<std::byte> tail(static_cast<std::size_t>(file_size - offset));
+      if (!FileOps::read_at(journal.handle_, offset, tail.data(), tail.size(), error)) {
+        journal.release();
+        return Status::make(ErrorCode::IoError, "journal tail cannot be read: " + error);
+      }
+      const bool damaged = is_damage_and_not_a_torn_tail(tail);
+      outcome = damaged ? RecoveryOutcome::CorruptRecord : RecoveryOutcome::TornTailRecovered;
+      writable = writable && !damaged;
+      detail = damaged ? "record length does not match the records behind it"
+                       : "final record is incomplete";
+      RecoveryDiagnostic diagnostic;
+      diagnostic.outcome = outcome;
+      diagnostic.offset = offset;
+      diagnostic.detail = detail;
+      journal.recovery_.diagnostics.push_back(std::move(diagnostic));
+      break;
+    }
+    if (total > options.max_bytes || offset > options.max_bytes - total) {
+      outcome = RecoveryOutcome::BoundsExceeded;
+      writable = false;
+      detail = "journal is larger than the configured size bound";
       RecoveryDiagnostic diagnostic;
       diagnostic.outcome = outcome;
       diagnostic.offset = offset;
@@ -573,8 +668,7 @@ Result<Journal> Journal::open(const std::filesystem::path& path, JournalOpenMode
     }
     std::uint16_t type_value = 0;
     std::memcpy(&type_value, record_bytes.data() + 4, 2);
-    if (type_value < static_cast<std::uint16_t>(JournalRecordType::FederationIdentity) ||
-        type_value > static_cast<std::uint16_t>(JournalRecordType::EpochState)) {
+    if (!is_known_type(type_value)) {
       outcome = RecoveryOutcome::UnsupportedRecord;
       writable = false;
       detail = "record type is not implemented by this build";
@@ -625,7 +719,10 @@ Result<Journal> Journal::open(const std::filesystem::path& path, JournalOpenMode
   journal.recovery_.good_bytes = good_bytes;
   journal.recovery_.writable = writable;
   journal.recovery_.detail = detail;
-  journal.next_sequence_ = previous_sequence + 1;
+  // After the last sequence there is none left, and append() says so.
+  journal.next_sequence_ = previous_sequence == std::numeric_limits<std::uint64_t>::max()
+                               ? previous_sequence
+                               : previous_sequence + 1;
   journal.size_bytes_ = file_size;
 
   if (outcome == RecoveryOutcome::TornTailRecovered && writable && options.truncate_torn_tail) {
@@ -664,6 +761,14 @@ Status Journal::append(const JournalRecord& record) {
   if (record.payload.size() > options_.max_payload_bytes) {
     return Status::make(ErrorCode::BoundsExceeded, "record payload exceeds the configured bound");
   }
+  // Recovery stops at a type it does not know, and at a sequence that does not
+  // increase.
+  if (!is_known_type(static_cast<std::uint16_t>(record.type))) {
+    return Status::make(ErrorCode::InvalidArgument, "record type is not implemented by this build");
+  }
+  if (next_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+    return Status::make(ErrorCode::Overflow, "journal sequence is exhausted");
+  }
   // Recovery refuses a journal that holds more records than the bound, so the
   // bound is enforced here as well. Without it the runtime could write a
   // journal that it would not open again.
@@ -682,19 +787,25 @@ Status Journal::append(const JournalRecord& record) {
                         "journal before writing more");
   }
   std::string error;
-  if (!FileOps::write_at(handle_, size_bytes_, bytes.data(), bytes.size(), error)) {
-    return Status::make(ErrorCode::IoError, "journal append failed: " + error);
-  }
-  if (!FileOps::flush(handle_, error)) {
-    return Status::make(ErrorCode::IoError, "journal flush failed: " + error);
+  const bool written = FileOps::write_at(handle_, size_bytes_, bytes.data(), bytes.size(), error);
+  if (!written || !FileOps::flush(handle_, error)) {
+    // The caller is told that this record is not part of the history, so none
+    // of it may stay behind for the next append or the next start to find.
+    std::string cut_error;
+    if (!FileOps::truncate(handle_, size_bytes_, cut_error) ||
+        !FileOps::flush(handle_, cut_error)) {
+      recovery_.writable = false;
+      recovery_.detail = "a failed append could not be taken back: " + cut_error;
+    }
+    return Status::make(ErrorCode::IoError, std::string(written ? "journal flush failed: "
+                                                                : "journal append failed: ") +
+                                                error);
   }
   size_bytes_ = total;
   // The record is part of the valid history this handle reports and reads back.
   recovery_.good_bytes = total;
   ++recovery_.record_count;
-  if (!checked_inc_u64(next_sequence_)) {
-    return Status::make(ErrorCode::Overflow, "journal sequence is exhausted");
-  }
+  ++next_sequence_;
   return Status::success();
 }
 
@@ -703,7 +814,9 @@ Status Journal::flush() {
     return Status::make(ErrorCode::NotInitialized, "journal is not open");
   }
   std::string error;
-  if (!FileOps::flush(handle_, error)) {
+  // Where nothing may be written there is nothing to flush, and the system
+  // refuses to flush a file that is only read.
+  if (recovery_.writable && !FileOps::flush(handle_, error)) {
     return Status::make(ErrorCode::IoError, "journal flush failed: " + error);
   }
   return Status::success();
@@ -756,8 +869,22 @@ Status Journal::compact(const std::vector<JournalRecord>& records) {
   if (handle_ == nullptr) {
     return Status::make(ErrorCode::NotInitialized, "journal is not open");
   }
+  if (!recovery_.writable) {
+    // A damaged history is never rewritten, and a read-only one is not ours.
+    return Status::make(ErrorCode::Refused, "journal is not writable: " + recovery_.detail);
+  }
   if (records.size() > options_.max_records) {
     return Status::make(ErrorCode::BoundsExceeded, "compacted journal would exceed the record bound");
+  }
+  // What recovery would refuse must not take the place of a good history.
+  for (const JournalRecord& record : records) {
+    if (record.payload.size() > options_.max_payload_bytes) {
+      return Status::make(ErrorCode::BoundsExceeded, "record payload exceeds the configured bound");
+    }
+    if (!is_known_type(static_cast<std::uint16_t>(record.type))) {
+      return Status::make(ErrorCode::InvalidArgument,
+                          "record type is not implemented by this build");
+    }
   }
   const std::filesystem::path temporary = temporary_path_for(path_);
   std::string error;
@@ -768,6 +895,7 @@ Status Journal::compact(const std::vector<JournalRecord>& records) {
   std::uint64_t offset = 0;
   std::uint64_t sequence = 1;
   bool ok = true;
+  ErrorCode failure = ErrorCode::IoError;
   const std::vector<std::byte> header = make_header_bytes();
   if (!FileOps::write_at(out, offset, header.data(), header.size(), error)) {
     ok = false;
@@ -783,6 +911,7 @@ Status Journal::compact(const std::vector<JournalRecord>& records) {
     std::uint64_t projected = 0;
     if (!checked_add_u64(offset, bytes.size(), projected) || projected > options_.max_bytes) {
       error = "compacted journal would exceed the configured size bound";
+      failure = ErrorCode::CapacityExceeded;
       ok = false;
       break;
     }
@@ -804,10 +933,17 @@ Status Journal::compact(const std::vector<JournalRecord>& records) {
   if (!ok) {
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
-    return Status::make(ErrorCode::IoError, "journal compaction failed: " + error);
+    return Status::make(failure, "journal compaction failed: " + error);
   }
   release();
   if (!FileOps::replace_file(temporary, path_, error)) {
+    // The old history is still in its place, and the caller goes on with it.
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    auto original = Journal::open(path_, JournalOpenMode::OpenOrCreateReadWrite, options_);
+    if (original.has_value()) {
+      *this = std::move(original.value());
+    }
     return Status::make(ErrorCode::IoError, "compacted journal cannot replace the original: " +
                                                 error);
   }
@@ -824,7 +960,7 @@ Status Journal::close() {
     return Status::success();
   }
   std::string error;
-  const bool flushed = FileOps::flush(handle_, error);
+  const bool flushed = !recovery_.writable || FileOps::flush(handle_, error);
   release();
   if (!flushed) {
     return Status::make(ErrorCode::IoError, "journal flush on close failed: " + error);

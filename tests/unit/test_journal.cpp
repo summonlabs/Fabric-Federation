@@ -7,6 +7,8 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
+#include <string>
 
 #include "fixture.hpp"
 #include "test_harness.hpp"
@@ -38,8 +40,9 @@ struct Scratch {
 
 std::vector<std::byte> read_file(const std::filesystem::path& path) {
   std::ifstream stream(path, std::ios::binary);
-  std::vector<char> raw((std::istreambuf_iterator<char>(stream)),
-                        std::istreambuf_iterator<char>());
+  std::ostringstream content;
+  content << stream.rdbuf();
+  const std::string raw = content.str();
   std::vector<std::byte> out(raw.size());
   for (std::size_t i = 0; i < raw.size(); ++i) {
     out[i] = static_cast<std::byte>(static_cast<unsigned char>(raw[i]));

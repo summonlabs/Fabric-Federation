@@ -6,6 +6,15 @@
 
 namespace fabric_federation {
 
+namespace {
+
+// The numbers between the groups of MessageType are not message types.
+bool is_implemented(std::uint16_t type) noexcept {
+  return type <= kMaxMessageType && to_string(static_cast<MessageType>(type)) != "unknown";
+}
+
+}  // namespace
+
 std::string_view to_string(MessageType type) noexcept {
   switch (type) {
     case MessageType::Hello:
@@ -78,7 +87,7 @@ bool parse_message_type(std::string_view text, MessageType& out) noexcept {
   for (std::uint16_t value = static_cast<std::uint16_t>(MessageType::Hello);
        value <= kMaxMessageType; ++value) {
     const auto type = static_cast<MessageType>(value);
-    if (to_string(type) == text) {
+    if (is_implemented(value) && to_string(type) == text) {
       out = type;
       return true;
     }
@@ -151,7 +160,7 @@ Result<Message> read_message(Socket& socket, const FrameLimits& limits) {
   if (stored != computed) {
     return Status::make(ErrorCode::ChecksumMismatch, "frame digest does not match its content");
   }
-  if (type_value < static_cast<std::uint16_t>(MessageType::Hello) || type_value > kMaxMessageType) {
+  if (!is_implemented(type_value)) {
     return Status::make(ErrorCode::ProtocolViolation,
                         "frame declares message type " + std::to_string(type_value) +
                             " which this build does not implement");
@@ -292,8 +301,11 @@ Result<WelcomeResponse> WelcomeResponse::decode(Reader& reader) {
   if (!policy_id.has_value()) {
     return policy_id.status();
   }
-  auto parsed_policy = PolicyId::parse(policy_id.value());
-  if (parsed_policy.has_value()) {
+  if (!policy_id.value().empty()) {
+    auto parsed_policy = PolicyId::parse(policy_id.value());
+    if (!parsed_policy.has_value()) {
+      return parsed_policy.status();
+    }
     response.policy_id = std::move(parsed_policy.value());
   }
   auto policy_generation = reader.u64();
@@ -328,7 +340,9 @@ Result<ErrorResponse> ErrorResponse::decode(Reader& reader) {
   if (!code.has_value()) {
     return code.status();
   }
-  if (code.value() > static_cast<std::uint16_t>(ErrorCode::Internal)) {
+  // An error that says Ok would reach the caller as a success.
+  if (code.value() == static_cast<std::uint16_t>(ErrorCode::Ok) ||
+      code.value() > static_cast<std::uint16_t>(ErrorCode::Internal)) {
     return Status::make(ErrorCode::ProtocolViolation, "error code is out of range");
   }
   response.code = static_cast<ErrorCode>(code.value());
@@ -585,6 +599,9 @@ Result<LeaseResponse> LeaseResponse::decode(Reader& reader) {
   if (!code.has_value()) {
     return code.status();
   }
+  if (code.value() > static_cast<std::uint16_t>(ErrorCode::Internal)) {
+    return Status::make(ErrorCode::ProtocolViolation, "error code is out of range");
+  }
   response.code = static_cast<ErrorCode>(code.value());
   auto detail = reader.text(kMaxTextLength);
   if (!detail.has_value()) {
@@ -621,6 +638,9 @@ Result<LeaseRevokeRequest> LeaseRevokeRequest::decode(Reader& reader) {
   auto reason = reader.u16();
   if (!reason.has_value()) {
     return reason.status();
+  }
+  if (reason.value() > static_cast<std::uint16_t>(ReasonCode::MaxReasonCode)) {
+    return Status::make(ErrorCode::ProtocolViolation, "reason code is out of range");
   }
   request.reason = static_cast<ReasonCode>(reason.value());
   auto detail = reader.text(kMaxTextLength);
@@ -696,6 +716,9 @@ Result<MemberActionRequest> MemberActionRequest::decode(Reader& reader) {
   if (!reason.has_value()) {
     return reason.status();
   }
+  if (reason.value() > static_cast<std::uint16_t>(ReasonCode::MaxReasonCode)) {
+    return Status::make(ErrorCode::ProtocolViolation, "reason code is out of range");
+  }
   request.reason = static_cast<ReasonCode>(reason.value());
   auto detail = reader.text(kMaxTextLength);
   if (!detail.has_value()) {
@@ -722,6 +745,9 @@ Result<SimpleResponse> SimpleResponse::decode(Reader& reader) {
   auto code = reader.u16();
   if (!code.has_value()) {
     return code.status();
+  }
+  if (code.value() > static_cast<std::uint16_t>(ErrorCode::Internal)) {
+    return Status::make(ErrorCode::ProtocolViolation, "error code is out of range");
   }
   response.code = static_cast<ErrorCode>(code.value());
   auto detail = reader.text(kMaxTextLength);

@@ -46,6 +46,17 @@ std::filesystem::path scratch_directory() {
   return base;
 }
 
+// Waits for the readiness file of a process for as long as that process runs.
+Result<std::string> wait_until_ready(ChildProcess& process, const std::filesystem::path& path) {
+  for (;;) {
+    const bool running = process.running();
+    auto content = wait_for_ready_file(path, 1);
+    if (content.has_value() || !running) {
+      return content;
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -83,7 +94,7 @@ int main() {
                  coordinator.status().to_string().c_str());
     return 1;
   }
-  auto ready = wait_for_ready_file(coordinator_ready);
+  auto ready = wait_until_ready(coordinator.value(), coordinator_ready);
   if (!ready.has_value()) {
     std::fprintf(stderr, "%s\n", ready.status().to_string().c_str());
     const Status killed = coordinator.value().terminate_now();
@@ -100,6 +111,16 @@ int main() {
   const std::vector<std::uint16_t> control_ports = {7411, 7412};
   std::vector<ChildProcess> members;
   std::vector<std::uint16_t> probe_ports;
+  // Ends every process this example started.
+  const auto give_up = [&] {
+    for (ChildProcess& member : members) {
+      const Status ended = member.terminate_now();
+      (void)ended;
+    }
+    const Status killed = coordinator.value().terminate_now();
+    (void)killed;
+    return 1;
+  };
   for (std::size_t i = 0; i < identities.size(); ++i) {
     const std::filesystem::path member_ready = scratch / (identities[i].first + ".ready");
     ProcessSpec member_spec;
@@ -119,16 +140,14 @@ int main() {
     if (!member.has_value()) {
       std::fprintf(stderr, "member could not be started: %s\n",
                    member.status().to_string().c_str());
-      const Status killed = coordinator.value().terminate_now();
-      (void)killed;
-      return 1;
+      return give_up();
     }
-    auto member_ready_content = wait_for_ready_file(member_ready);
+    auto member_ready_content = wait_until_ready(member.value(), member_ready);
     if (!member_ready_content.has_value()) {
       std::fprintf(stderr, "%s\n", member_ready_content.status().to_string().c_str());
       const Status killed = member.value().terminate_now();
       (void)killed;
-      return 1;
+      return give_up();
     }
     const std::string first = member_ready_content.value();
     const std::size_t newline = first.find('\n');
@@ -142,11 +161,12 @@ int main() {
                 static_cast<unsigned>(control_ports[i]));
   }
 
+  bool complete = true;
   const auto step = [&](std::size_t index, const std::string& command) {
     auto reply = send_control_command(control_ports[index], command);
     std::printf("  -> %s\n", reply.has_value() ? reply.value().c_str()
                                               : reply.status().to_string().c_str());
-    return reply;
+    complete = complete && reply.has_value() && reply.value().rfind("OK", 0) == 0;
   };
 
   std::printf("join sequence driven through the members' own processes\n");
@@ -168,9 +188,17 @@ int main() {
   std::printf("shutting the members down\n");
   for (std::size_t i = 0; i < members.size(); ++i) {
     step(i, "stop");
+    if (!complete) {
+      break;
+    }
     auto exit_code = members[i].wait();
     std::printf("  member %zu exited with %d\n", i,
                 exit_code.has_value() ? exit_code.value() : -1);
+    complete = complete && exit_code.has_value() && exit_code.value() == 0;
+  }
+  if (!complete) {
+    std::fprintf(stderr, "a step of the example failed\n");
+    return give_up();
   }
   const Status killed = coordinator.value().terminate_now();
   (void)killed;

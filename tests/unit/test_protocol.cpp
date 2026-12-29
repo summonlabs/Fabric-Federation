@@ -4,6 +4,7 @@
 // Transport and framing tests: real loopback TCP, framing validation, hostile
 // frames and partial delivery.
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include <vector>
 

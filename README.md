@@ -80,8 +80,12 @@ ffed-member --federation fed-... --member mbr-... --domain dom-... --spec "gen=1
             --coordinator-port <port> --control-port 0 --listen-for-probes
 ```
 
-Each daemon prints a `READY` line and, with `--control-port`, serves a newline-delimited
-operator channel (`stats`, `state`, `fence`, `advance-epoch`, `reconcile`, `stop`).
+Each daemon prints a `READY` line once it serves and, with `--control-port`, serves a
+newline-delimited operator channel. The coordinator answers `stats`, `state`, `fence`,
+`advance-epoch`, `reconcile` and `stop`; a member answers `identity`, `propose`, `accept`,
+`endorse`, `reattest`, `authority`, `local`, `lease`, `probe`, `digest` and `stop`, among
+others. A command line or a command that is not understood as a whole is refused before it
+has any effect.
 
 ## The model in one page
 
@@ -144,6 +148,7 @@ apps/                        ffed-coordinator, ffed-member, ffed-cli
 examples/                    one-process and multi-process worked examples
 tests/unit/                  model, lifecycle, authority, state, journal, protocol, concurrency
 tests/integration/           multi-process proof over loopback TCP
+tests/contract/              one program per subject of the contract: 150 cases in 12 programs
 benchmarks/                  completed-work measurements
 consumer/                    downstream find_package consumer
 docs/                        architecture, authority model, canonical form, concurrency

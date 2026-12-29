@@ -139,6 +139,12 @@ set(FFED_SOURCES
   src/member_runtime.cpp
   src/control.cpp)
 
+if(WIN32 AND FFED_LIBRARY_TYPE STREQUAL "SHARED")
+  # Windows looks for a DLL next to the program that uses it, so the programs and
+  # the library share one directory in this configuration.
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin)
+endif()
+
 add_library(FabricFederation ${FFED_LIBRARY_TYPE} ${FFED_SOURCES} ${FFED_PUBLIC_HEADERS})
 add_library(SummonSoftwareLabs::FabricFederation ALIAS FabricFederation)
 
@@ -174,6 +180,7 @@ set_target_properties(FabricFederation PROPERTIES
   SOVERSION ${PROJECT_VERSION_MAJOR}
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   OUTPUT_NAME "FabricFederation")
 
 # ---------------------------------------------------------------------------

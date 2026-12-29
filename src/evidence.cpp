@@ -720,6 +720,12 @@ Status Artifact::validate(const ScopeCatalog& catalog) const {
                             std::string(fabric_federation::to_string(envelope.kind)) +
                             " must be issued by a member");
   }
+  if (!envelope.issuer.member.is_nil() && artifact_kind_requires_coordinator(envelope.kind)) {
+    return Status::make(ErrorCode::InvalidArgument,
+                        "artefact kind " +
+                            std::string(fabric_federation::to_string(envelope.kind)) +
+                            " is never issued by a member");
+  }
 
   const ArtifactBody& declaration = this->body;
   switch (envelope.kind) {
@@ -818,6 +824,13 @@ Status Artifact::validate(const ScopeCatalog& catalog) const {
       if (declaration.declared_identity.member != envelope.subject) {
         return Status::make(ErrorCode::InvalidArgument,
                             "delegation declaration identity does not match the subject");
+      }
+      // The declared terms obey the rules a constitution obeys.
+      MemberConstitution offered = declaration.declaration.constitution;
+      offered.delegated = declaration.delegated_terms;
+      status = validate_constitution(offered, catalog);
+      if (!status.ok()) {
+        return status;
       }
       break;
     }

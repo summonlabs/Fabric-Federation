@@ -124,6 +124,10 @@ int main() {
     std::fprintf(stderr, "the candidate is not tracked\n");
     return 1;
   }
+  if (!lifecycle_holds_federation_authority(candidate_state->lifecycle)) {
+    std::fprintf(stderr, "the candidate did not become a member\n");
+    return 1;
+  }
   std::printf("lifecycle:            %s\n", std::string(to_string(candidate_state->lifecycle)).c_str());
   std::printf("local authority:      %s\n",
               render_grants(candidate_state->retained_local_authority).c_str());

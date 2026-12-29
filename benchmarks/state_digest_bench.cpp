@@ -47,7 +47,7 @@ int main() {
         return 1;
       }
     }
-    report("derive+digest members=" + std::to_string(members) + " artifacts=" +
+    report("derive+digest members=" + std::to_string(state.value().member_count()) + " artifacts=" +
                std::to_string(state.value().artifact_count),
            kIterations, timer.milliseconds());
     const Status stopped = coordinator->stop();

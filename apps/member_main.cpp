@@ -15,7 +15,6 @@
 #include <memory>
 #include <sstream>
 #include <string>
-#include <thread>
 
 #include "common.hpp"
 #include "fabric_federation/member_runtime.hpp"
@@ -41,67 +40,34 @@ struct Options {
 };
 
 std::string handle_command(const std::string& line, MemberFabricRuntime& member,
-                           std::atomic<bool>& stopping);
-
-void serve_control(std::atomic<bool>& stopping, std::uint16_t port, MemberFabricRuntime& member,
-                   Status& startup_status) {
-  auto listener = Listener::bind_loopback(port, 8);
-  if (!listener.has_value()) {
-    startup_status = listener.status();
-    return;
-  }
-  startup_status = Status::success();
-  std::printf("CONTROL %u\n", static_cast<unsigned>(listener.value().port()));
-  std::fflush(stdout);
-  while (!stopping.load()) {
-    auto accepted = listener.value().accept();
-    if (!accepted.has_value()) {
-      break;
-    }
-    Socket socket = std::move(accepted.value());
-    std::string buffer;
-    std::byte chunk[512];
-    for (;;) {
-      auto read = socket.recv_some(std::span<std::byte>(chunk, sizeof(chunk)));
-      if (!read.has_value() || read.value() == 0) {
-        break;
-      }
-      buffer.append(reinterpret_cast<const char*>(chunk), read.value());
-      std::size_t newline = buffer.find('\n');
-      while (newline != std::string::npos) {
-        const std::string command = buffer.substr(0, newline);
-        buffer.erase(0, newline + 1);
-        const std::string response = handle_command(command, member, stopping);
-        const Status wrote = socket.send_all(std::span<const std::byte>(
-            reinterpret_cast<const std::byte*>(response.data()), response.size()));
-        (void)wrote;
-        if (command == "stop") {
-          break;
-        }
-        newline = buffer.find('\n');
-      }
-      if (stopping.load()) {
-        break;
-      }
-    }
-    const Status closed = socket.shutdown_send();
-    (void)closed;
-  }
-}
-
-std::string handle_command(const std::string& line, MemberFabricRuntime& member,
                            std::atomic<bool>& stopping) {
   std::istringstream stream(line);
   std::string command;
   stream >> command;
   const auto finish = [](const std::string& text) { return text + "\n"; };
+  const auto surplus = [&stream] { return !ffed::app::command_ends(stream); };
+  const std::string too_many = "ERR " + command + " has too many words";
+  // A number that may be left out, but not misspelt.
+  const auto optional_number = [&stream](std::uint64_t& value) {
+    bool present = false;
+    return ffed::app::next_number(stream, value, present) || !present;
+  };
   const auto describe_response = [](const ArtifactResponse& response) {
-    return std::string(to_string(response.outcome)) + " digest=" +
+    // A coordinator that refused the evidence did not do what was asked for. A
+    // duplicate is no refusal: the evidence is in place.
+    return std::string(response.rejected ? "ERR " : "OK ") +
+           std::string(to_string(response.outcome)) + " digest=" +
            response.artifact_digest.to_hex().substr(0, 16) + " state=" +
            response.state_digest.to_hex().substr(0, 16) + " " + response.detail;
   };
   if (command.empty()) {
     return finish("ERR empty");
+  }
+  if ((command == "stop" || command == "identity" || command == "reattest" ||
+       command == "stop-probe-listener" || command == "start-probe-listener" ||
+       command == "probe-port" || command == "digest" || command == "describe") &&
+      surplus()) {
+    return finish(too_many);
   }
   if (command == "stop") {
     stopping.store(true);
@@ -117,54 +83,79 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
   }
   if (command == "accept") {
     std::uint64_t lineage = 0;
-    stream >> lineage;
+    if (!optional_number(lineage)) {
+      return finish("ERR the lineage is not a number");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto response = member.accept(Lineage(lineage));
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "reattest") {
     auto response = member.reattest();
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "leave") {
     std::uint64_t lineage = 0;
-    stream >> lineage;
+    if (!optional_number(lineage)) {
+      return finish("ERR the lineage is not a number");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto response = member.leave(Lineage(lineage));
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "fence-self") {
     std::uint64_t lineage = 0;
-    stream >> lineage;
+    if (!optional_number(lineage)) {
+      return finish("ERR the lineage is not a number");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto response = member.self_fence(Lineage(lineage), ReasonCode::MembershipFencedByOrder,
                                       "the member fenced its own federation authority");
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "restart") {
     std::uint64_t incarnation = 0;
-    if (!(stream >> incarnation)) {
+    bool present = false;
+    if (!ffed::app::next_number(stream, incarnation, present)) {
       return finish("ERR restart requires an incarnation");
+    }
+    if (surplus()) {
+      return finish(too_many);
     }
     auto response = member.restart_with_new_incarnation(Incarnation(incarnation));
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "withdraw") {
     std::string grants;
     std::uint64_t lineage = 0;
-    stream >> grants >> lineage;
+    stream >> grants;
+    if (!optional_number(lineage)) {
+      return finish("ERR the lineage is not a number");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto parsed = ffed::app::parse_grants(grants, AuthorityVerb::Mutate);
     if (!parsed.has_value()) {
       return finish("ERR " + parsed.status().to_string());
@@ -173,11 +164,16 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "declare") {
     std::string terms;
-    stream >> terms;
+    if (!(stream >> terms)) {
+      return finish("ERR declare requires the delegation terms");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto parsed = ffed::app::parse_terms(terms);
     if (!parsed.has_value()) {
       return finish("ERR " + parsed.status().to_string());
@@ -186,7 +182,7 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "propose") {
     // propose <member> <domain> <incarnation> <lineage> <spec>
@@ -194,7 +190,10 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::string domain_text;
     std::uint64_t incarnation = 0;
     std::uint64_t lineage = 0;
-    if (!(stream >> member_text >> domain_text >> incarnation >> lineage)) {
+    bool present = false;
+    if (!(stream >> member_text >> domain_text) ||
+        !ffed::app::next_number(stream, incarnation, present) ||
+        !ffed::app::next_number(stream, lineage, present)) {
       return finish("ERR propose requires <member> <domain> <incarnation> <lineage> <spec>");
     }
     std::string spec;
@@ -220,14 +219,17 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "endorse") {
     std::string member_text;
     std::string domain_text;
     std::uint64_t incarnation = 0;
     std::uint64_t lineage = 0;
-    if (!(stream >> member_text >> domain_text >> incarnation >> lineage)) {
+    bool present = false;
+    if (!(stream >> member_text >> domain_text) ||
+        !ffed::app::next_number(stream, incarnation, present) ||
+        !ffed::app::next_number(stream, lineage, present)) {
       return finish("ERR endorse requires <member> <domain> <incarnation> <lineage> <spec>");
     }
     std::string spec;
@@ -253,13 +255,16 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     if (!response.has_value()) {
       return finish("ERR " + response.status().to_string());
     }
-    return finish("OK " + describe_response(response.value()));
+    return finish(describe_response(response.value()));
   }
   if (command == "authority") {
     std::string scope;
     std::string verb;
     std::string lease_text;
     stream >> scope >> verb >> lease_text;
+    if (surplus()) {
+      return finish(too_many);
+    }
     AuthorityVerb parsed_verb = AuthorityVerb::Mutate;
     if (!verb.empty() && !parse_verb(verb, parsed_verb)) {
       return finish("ERR unknown verb");
@@ -293,6 +298,9 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::string scope;
     std::string verb;
     stream >> scope >> verb;
+    if (surplus()) {
+      return finish(too_many);
+    }
     AuthorityVerb parsed_verb = AuthorityVerb::Administer;
     if (!verb.empty() && !parse_verb(verb, parsed_verb)) {
       return finish("ERR unknown verb");
@@ -312,7 +320,13 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::string grants;
     std::uint64_t not_after_epoch = 0;
     std::uint64_t lifetime = 0;
-    stream >> grants >> not_after_epoch >> lifetime;
+    stream >> grants;
+    if (!optional_number(not_after_epoch) || !optional_number(lifetime)) {
+      return finish("ERR the last epoch and the lifetime are numbers");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto parsed = ffed::app::parse_grants(grants, AuthorityVerb::Mutate);
     if (!parsed.has_value()) {
       return finish("ERR " + parsed.status().to_string());
@@ -331,7 +345,14 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::string member_text;
     std::string host;
     std::uint64_t port = 0;
-    stream >> member_text >> host >> port;
+    bool present = false;
+    if (!(stream >> member_text >> host) || !ffed::app::next_number(stream, port, present) ||
+        port == 0 || port > 65535) {
+      return finish("ERR " + command + " requires <member> <host> <port>");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto peer = MemberId::parse(member_text);
     if (!peer.has_value()) {
       return finish("ERR the peer identifier is malformed");
@@ -339,7 +360,7 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::vector<MemberFabricRuntime::PeerTarget> targets;
     MemberFabricRuntime::PeerTarget target;
     target.member = peer.value();
-    target.endpoint.host = host.empty() ? "127.0.0.1" : host;
+    target.endpoint.host = host;
     target.endpoint.port = static_cast<std::uint16_t>(port);
     targets.push_back(std::move(target));
     const MemberObservation observation = member.probe_peers(targets);
@@ -354,6 +375,9 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     if (!reported.has_value()) {
       return finish("ERR " + reported.status().to_string());
     }
+    if (reported.value().code != ErrorCode::Ok) {
+      return finish("ERR the observation was refused: " + reported.value().detail);
+    }
     return finish("OK " + detail);
   }
   if (command == "remote-probe") {
@@ -362,7 +386,14 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::string member_text;
     std::string host;
     std::uint64_t port = 0;
-    stream >> member_text >> host >> port;
+    bool present = false;
+    if (!(stream >> member_text >> host) || !ffed::app::next_number(stream, port, present) ||
+        port == 0 || port > 65535) {
+      return finish("ERR " + command + " requires <member> <host> <port>");
+    }
+    if (surplus()) {
+      return finish(too_many);
+    }
     auto peer = MemberId::parse(member_text);
     if (!peer.has_value()) {
       return finish("ERR the peer identifier is malformed");
@@ -370,7 +401,7 @@ std::string handle_command(const std::string& line, MemberFabricRuntime& member,
     std::vector<MemberFabricRuntime::PeerTarget> targets;
     MemberFabricRuntime::PeerTarget target;
     target.member = peer.value();
-    target.endpoint.host = host.empty() ? "127.0.0.1" : host;
+    target.endpoint.host = host;
     target.endpoint.port = static_cast<std::uint16_t>(port);
     targets.push_back(std::move(target));
     const MemberObservation observation = member.probe_peers(targets);
@@ -431,6 +462,32 @@ int main(int argc, char* argv[]) {
     return argc <= 1 ? 2 : 0;
   }
 
+  using ffed::app::OptionKind;
+  constexpr std::uint64_t kAnyNumber = 0xffffffffffffffffull;
+  const Status known = ffed::app::check_arguments(
+      arguments, {{"--federation"},
+                  {"--member"},
+                  {"--domain"},
+                  {"--spec"},
+                  {"--generation", OptionKind::Number, 1, kAnyNumber},
+                  {"--incarnation", OptionKind::Number, 1, kAnyNumber},
+                  {"--node"},
+                  {"--coordinator-host"},
+                  {"--coordinator-port", OptionKind::Number, 1, 65535},
+                  {"--listen-for-probes", OptionKind::Flag},
+                  {"--probe-port", OptionKind::Number, 0, 65535},
+                  {"--control-port", OptionKind::Number, 0, 65535},
+                  {"--reattest", OptionKind::Flag},
+                  {"--ready-file"}});
+  if (!known.ok()) {
+    std::fprintf(stderr, "ffed-member: %s\n", known.message().c_str());
+    return 2;
+  }
+  if (!arguments.has("--coordinator-port")) {
+    std::fprintf(stderr, "ffed-member: --coordinator-port is required\n");
+    return 2;
+  }
+
   Options options;
   const std::string federation_text = arguments.get("--federation");
   auto federation = FederationId::parse(federation_text);
@@ -457,7 +514,7 @@ int main(int argc, char* argv[]) {
   options.incarnation = Incarnation(arguments.get_u64("--incarnation", 1));
 
   const std::string node_text = arguments.get("--node");
-  if (node_text.empty()) {
+  if (!arguments.has("--node")) {
     options.node = NodeId::derive(member_id.value().to_string(), options.incarnation.value());
   } else {
     auto node = NodeId::parse(node_text);
@@ -484,6 +541,19 @@ int main(int argc, char* argv[]) {
   config.listen_for_probes = options.listen_for_probes;
   config.probe_port = options.probe_port;
 
+  // The control port is taken before the member says anything to the coordinator
+  // and before anything says that the daemon serves.
+  Listener control;
+  if (arguments.has("--control-port")) {
+    auto bound = Listener::bind_loopback(options.control_port, 8);
+    if (!bound.has_value()) {
+      std::fprintf(stderr, "ffed-member: the control port: %s\n",
+                   bound.status().to_string().c_str());
+      return 1;
+    }
+    control = std::move(bound.value());
+  }
+
   auto created = MemberFabricRuntime::create(config);
   if (!created.has_value()) {
     std::fprintf(stderr, "ffed-member: %s\n", created.status().to_string().c_str());
@@ -496,43 +566,47 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  std::printf("READY member=%s node=%s incarnation=%llu probe-port=%u control-port=%u\n",
-              options.constitution.member.to_string().c_str(), options.node.to_string().c_str(),
-              static_cast<unsigned long long>(options.incarnation.value()),
-              static_cast<unsigned>(member->probe_port()),
-              static_cast<unsigned>(options.control_port));
-  std::fflush(stdout);
-
   // A restarted member re-declares its identity immediately when asked. The
   // generation and constitution digest are unchanged, so consent still stands,
   // but the new incarnation has to be presented before authority can follow it.
   if (arguments.has("--reattest")) {
     auto response = member->reattest();
-    if (!response.has_value()) {
+    if (!response.has_value() || response.value().rejected) {
       std::fprintf(stderr, "ffed-member: re-attestation failed: %s\n",
-                   response.status().to_string().c_str());
+                   response.has_value() ? response.value().detail.c_str()
+                                        : response.status().to_string().c_str());
       return 1;
     }
     std::printf("REATTESTED %s\n", std::string(to_string(response.value().outcome)).c_str());
-    std::fflush(stdout);
   }
+
+  std::printf("READY member=%s node=%s incarnation=%llu probe-port=%u control-port=%u\n",
+              options.constitution.member.to_string().c_str(), options.node.to_string().c_str(),
+              static_cast<unsigned long long>(options.incarnation.value()),
+              static_cast<unsigned>(member->probe_port()), static_cast<unsigned>(control.port()));
+  if (control.valid()) {
+    std::printf("CONTROL %u\n", static_cast<unsigned>(control.port()));
+  }
+  bool announced = ffed::app::output_written();
 
   if (!options.ready_file.empty()) {
     std::ofstream ready(options.ready_file, std::ios::binary | std::ios::trunc);
-    if (ready) {
-      ready << options.constitution.member.to_string() << "\n" << member->probe_port() << "\n";
-      ready.flush();
-    }
+    ready << options.constitution.member.to_string() << "\n" << member->probe_port() << "\n";
+    ready.close();
+    announced = announced && !ready.fail();
+  }
+  if (!announced) {
+    std::fprintf(stderr, "ffed-member: the readiness could not be written\n");
+    return 1;
   }
 
-  std::atomic<bool> stopping{false};
-  if (arguments.has("--control-port")) {
-    Status startup = Status::success();
-    std::thread control(
-        [&] { serve_control(stopping, options.control_port, *member, startup); });
-    control.join();
-    if (!startup.ok()) {
-      std::fprintf(stderr, "ffed-member: %s\n", startup.to_string().c_str());
+  if (control.valid()) {
+    std::atomic<bool> stopping{false};
+    ffed::app::serve_operator_channel(control, stopping, [&](const std::string& line) {
+      return handle_command(line, *member, stopping);
+    });
+    if (!stopping.load()) {
+      std::fprintf(stderr, "ffed-member: the control channel failed\n");
       return 1;
     }
   } else {
@@ -544,6 +618,5 @@ int main(int argc, char* argv[]) {
     }
   }
   std::printf("STOPPED\n");
-  std::fflush(stdout);
-  return 0;
+  return ffed::app::output_written() ? 0 : 1;
 }

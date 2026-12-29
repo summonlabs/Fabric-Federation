@@ -139,7 +139,8 @@ Status AuthorityLease::encode(Writer& writer) const {
   if (!status.ok()) {
     return status;
   }
-  return writer.text(revoke_detail, kMaxShortTextLength);
+  // A revocation is accepted with a detail of up to kMaxTextLength bytes.
+  return writer.text(revoke_detail, kMaxTextLength);
 }
 
 Result<AuthorityLease> AuthorityLease::decode(Reader& reader) {
@@ -208,8 +209,11 @@ Result<AuthorityLease> AuthorityLease::decode(Reader& reader) {
   if (!reason.has_value()) {
     return reason.status();
   }
+  if (reason.value() > static_cast<std::uint16_t>(ReasonCode::MaxReasonCode)) {
+    return Status::make(ErrorCode::InvalidArgument, "lease revocation reason is out of range");
+  }
   lease.revoke_reason = static_cast<ReasonCode>(reason.value());
-  auto detail = reader.text(kMaxShortTextLength);
+  auto detail = reader.text(kMaxTextLength);
   if (!detail.has_value()) {
     return detail.status();
   }

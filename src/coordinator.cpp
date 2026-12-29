@@ -6,8 +6,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <limits>
+#include <list>
 #include <map>
 #include <mutex>
+#include <set>
+#include <system_error>
 #include <thread>
 
 #include "fabric_federation/json.hpp"
@@ -95,13 +99,49 @@ Digest digest_of_parties(const std::vector<MemberId>& parties) {
   return writer.sha256();
 }
 
+// The clock only moves forward, so it stays at its largest value instead of
+// starting again at zero.
+Tick tick_after(Tick tick) {
+  return tick.value() == std::numeric_limits<std::uint64_t>::max() ? tick
+                                                                   : Tick(tick.value() + 1u);
+}
+
+// A record that recovery cannot decode keeps the coordinator from ever starting
+// again, so a value is read back once before it is written.
+template <class T>
+Status check_readable(const Writer& writer, std::string_view what) {
+  auto decoded = decode_payload<T>(writer.span());
+  if (!decoded.has_value()) {
+    return Status::make(ErrorCode::InvalidArgument,
+                        std::string(what) + " could not be read back from the journal: " +
+                            decoded.status().to_string());
+  }
+  return Status::success();
+}
+
+// True when both records are the same decision of the coordinator. The content
+// may differ in the tick and the text.
+bool same_decision(const Artifact& a, const Artifact& b) {
+  return a.envelope.issuer.member.is_nil() && b.envelope.issuer.member.is_nil() &&
+         a.envelope.kind == b.envelope.kind && a.envelope.federation == b.envelope.federation &&
+         a.envelope.subject == b.envelope.subject && a.body.epoch == b.body.epoch &&
+         a.body.lineage == b.body.lineage && a.body.reason_code == b.body.reason_code &&
+         a.body.declared_identity.constitution == b.body.declared_identity.constitution;
+}
+
 }  // namespace
 
 struct FederationCoordinator::Impl {
   CoordinatorConfig config;
   ScopeCatalog catalog;
   FederationPolicy policy;
+  // The policies that have been in force, the current one last. policy() hands
+  // out references, so an entry is never changed or removed.
+  std::list<FederationPolicy> policies;
 
+  // Serialises start() and stop(). Taken before any other lock and never by a
+  // worker or by the accept thread.
+  std::mutex lifecycle_mutex;
   mutable std::mutex mutex;
   std::vector<Artifact> artifacts;
   std::map<LeaseId, AuthorityLease> leases;
@@ -110,11 +150,13 @@ struct FederationCoordinator::Impl {
   Tick tick;
   Incarnation incarnation;
   std::uint64_t lease_sequence = 1;
+  // Submissions that left no artefact behind. The derivation counts the others.
   std::uint64_t duplicate_artifacts = 0;
   std::uint64_t rejected_artifacts = 0;
   Journal journal;
   bool durable = false;
   std::string recovery_detail;
+  std::vector<RecoveryDiagnostic> recovery_diagnostics;
   bool bootstrapped = false;
 
   // ---- server side --------------------------------------------------------
@@ -139,19 +181,22 @@ struct FederationCoordinator::Impl {
   // ignore the result.
   Tick next_tick_locked() {
     const Tick issued = tick;
-    tick = Tick(tick.value() + 1u);
+    tick = tick_after(tick);
     return issued;
   }
   // Record count at which the journal is compacted next.
   std::size_t journal_compact_at = JournalOptions{}.max_records / 2;
+  // Record count at which a full journal was last found impossible to compact.
+  std::size_t journal_full_at = 0;
   [[nodiscard]] Status journal_append(JournalRecordType type, const Writer& writer);
   [[nodiscard]] Status compact_journal_locked();
   [[nodiscard]] Result<FederationState> derive_locked() const;
   [[nodiscard]] Result<SubmissionOutcome> admit_locked(const Artifact& artifact);
-  [[nodiscard]] Status record_decision_locked(const Artifact& artifact,
-                                              std::vector<Artifact>& issued);
+  [[nodiscard]] Status record_decision_locked(Artifact artifact, std::vector<Artifact>& issued);
   void decide_locked(std::vector<Artifact>& issued);
-  [[nodiscard]] bool has_evidence_locked(const EvidenceId& evidence) const;
+  const FederationPolicy& policy_in_force_locked(const FederationState& state);
+  [[nodiscard]] LeaseId ended_lease_locked(const MemberIdentity* holder, Epoch epoch,
+                                           Tick now) const;
   [[nodiscard]] Status load_journal();
   [[nodiscard]] Status ensure_genesis();
 };
@@ -166,7 +211,20 @@ Status FederationCoordinator::Impl::journal_append(JournalRecordType type, const
     const Status compacted = compact_journal_locked();
     (void)compacted;
   }
-  return journal.append(type, writer.span());
+  Status appended = journal.append(type, writer.span());
+  if (appended.code() == ErrorCode::CapacityExceeded &&
+      journal_full_at != journal.recovery().record_count) {
+    // The size bound can be reached long before the record count that starts a
+    // compaction. The attempt is not repeated while the journal stays the same.
+    journal_full_at = journal.recovery().record_count;
+    if (compact_journal_locked().ok()) {
+      appended = journal.append(type, writer.span());
+      if (appended.ok()) {
+        journal_full_at = 0;
+      }
+    }
+  }
+  return appended;
 }
 
 // Every advance of the logical clock, every start of the coordinator and every
@@ -186,14 +244,8 @@ Status FederationCoordinator::Impl::compact_journal_locked() {
   }
   std::vector<JournalRecord> kept;
   kept.reserve(loaded.value().size());
-  for (JournalRecord& record : loaded.value()) {
-    if (record.type == JournalRecordType::TickHighWater ||
-        record.type == JournalRecordType::CoordinatorIncarnation ||
-        record.type == JournalRecordType::PartitionObservation) {
-      continue;
-    }
-    kept.push_back(std::move(record));
-  }
+  // The observations come first: recovery advances the clock by one for each of
+  // them, and in front of the other records that never passes the current tick.
   for (const auto& entry : observations) {
     Writer writer;
     const Status encoded = entry.second.encode(writer);
@@ -203,6 +255,24 @@ Status FederationCoordinator::Impl::compact_journal_locked() {
     JournalRecord record;
     record.type = JournalRecordType::PartitionObservation;
     record.payload.assign(writer.span().begin(), writer.span().end());
+    kept.push_back(std::move(record));
+  }
+  for (JournalRecord& record : loaded.value()) {
+    if (record.type == JournalRecordType::TickHighWater ||
+        record.type == JournalRecordType::CoordinatorIncarnation ||
+        record.type == JournalRecordType::PartitionObservation) {
+      continue;
+    }
+    if (record.type == JournalRecordType::Lease ||
+        record.type == JournalRecordType::LeaseRevocation) {
+      // Both start with the lease identifier. A lease that made room for a newer
+      // one is not part of the state any more.
+      Reader reader(std::span<const std::byte>(record.payload.data(), record.payload.size()));
+      auto id = reader.id16();
+      if (id.has_value() && leases.find(LeaseId::from_bytes(id.value())) == leases.end()) {
+        continue;
+      }
+    }
     kept.push_back(std::move(record));
   }
   {
@@ -247,6 +317,7 @@ Result<FederationState> FederationCoordinator::Impl::derive_locked() const {
   inputs.catalog = &catalog;
   inputs.artifacts = artifacts;
   inputs.replay_ledger = replay;
+  inputs.recovery = recovery_diagnostics;
   inputs.observations.reserve(observations.size());
   for (const auto& entry : observations) {
     inputs.observations.push_back(entry.second);
@@ -262,13 +333,54 @@ Result<FederationState> FederationCoordinator::Impl::derive_locked() const {
   return derived.value().state;
 }
 
-bool FederationCoordinator::Impl::has_evidence_locked(const EvidenceId& evidence) const {
-  for (const Artifact& artifact : artifacts) {
-    if (artifact.envelope.evidence == evidence) {
-      return true;
+// The policy the state was derived with: the newest policy record, otherwise the
+// genesis policy, otherwise the configured one. Decisions have to apply the
+// same one, or they contradict the policy digest the state reports.
+const FederationPolicy& FederationCoordinator::Impl::policy_in_force_locked(
+    const FederationState& state) {
+  if (policies.back().digest() == state.policy_digest) {
+    return policies.back();
+  }
+  for (auto known = policies.begin(); known != policies.end(); ++known) {
+    if (known->digest() == state.policy_digest) {
+      policies.splice(policies.end(), policies, known);
+      return policies.back();
     }
   }
-  return false;
+  for (const Artifact& artifact : artifacts) {
+    const FederationPolicy* candidate = nullptr;
+    if (artifact.envelope.kind == ArtifactKind::PolicyUpdate) {
+      candidate = &artifact.body.policy;
+    } else if (artifact.envelope.kind == ArtifactKind::FederationGenesis) {
+      candidate = &artifact.body.genesis.policy;
+    }
+    if (candidate != nullptr && candidate->digest() == state.policy_digest) {
+      policies.push_back(*candidate);
+      return policies.back();
+    }
+  }
+  return policies.back();
+}
+
+// The oldest lease that can no longer be spent, or a nil identifier when every
+// lease is live. With a holder, only leases of that member are considered.
+LeaseId FederationCoordinator::Impl::ended_lease_locked(const MemberIdentity* holder, Epoch epoch,
+                                                        Tick now) const {
+  const AuthorityLease* oldest = nullptr;
+  for (const auto& entry : leases) {
+    const AuthorityLease& lease = entry.second;
+    if (holder != nullptr && lease.holder.member != holder->member) {
+      continue;
+    }
+    if (evaluate_lease(lease, epoch, incarnation, now).state == LeaseState::Valid &&
+        (holder == nullptr || lease.holder == *holder)) {
+      continue;
+    }
+    if (oldest == nullptr || lease.issued_at < oldest->issued_at) {
+      oldest = &lease;
+    }
+  }
+  return oldest == nullptr ? LeaseId() : oldest->id;
 }
 
 Status FederationCoordinator::Impl::load_journal() {
@@ -277,7 +389,8 @@ Status FederationCoordinator::Impl::load_journal() {
     recovery_detail = "no journal configured: state does not survive a restart";
     return Status::success();
   }
-  bool fresh = !std::filesystem::exists(config.journal_path);
+  std::error_code unknown;
+  const bool fresh = !std::filesystem::exists(config.journal_path, unknown);
   auto opened = Journal::open(config.journal_path, JournalOpenMode::OpenOrCreateReadWrite);
   if (!opened.has_value()) {
     return opened.status();
@@ -286,6 +399,7 @@ Status FederationCoordinator::Impl::load_journal() {
   durable = true;
   recovery_detail =
       std::string(to_string(journal.recovery().outcome)) + ": " + journal.recovery().detail;
+  recovery_diagnostics = journal.recovery().diagnostics;
   if (!journal.recovery().writable) {
     return Status::make(ErrorCode::Refused,
                         "recovered journal is not writable: " + journal.recovery().detail);
@@ -294,10 +408,28 @@ Status FederationCoordinator::Impl::load_journal() {
   if (!records.has_value()) {
     return records.status();
   }
-  std::map<LeaseId, std::pair<ReasonCode, std::string>> revocations;
+  struct Revocation {
+    ReasonCode reason = ReasonCode::EvidenceUnknown;
+    std::string detail;
+    Tick at;
+  };
+  std::map<LeaseId, Revocation> revocations;
   std::uint64_t highest_incarnation = 0;
-  std::uint64_t highest_tick = config.initial_tick.value();
   std::uint64_t highest_lease_sequence = 0;
+  // The clock moves with the history: every operation that advanced it left the
+  // record that is read here, some of them without a tick of their own.
+  Tick clock = config.initial_tick;
+  bool federation_known = false;
+  // The first record that names a federation tells whose history this is.
+  const auto belongs_here = [&](const FederationId& named) {
+    const bool mine = federation_known || named == config.federation;
+    federation_known = true;
+    return mine;
+  };
+  const auto foreign = [](const FederationId& named) {
+    return Status::make(ErrorCode::Refused,
+                        "the journal holds the history of federation " + named.to_string());
+  };
   for (const JournalRecord& record : records.value()) {
     Reader reader(std::span<const std::byte>(record.payload.data(), record.payload.size()));
     switch (record.type) {
@@ -309,6 +441,18 @@ Status FederationCoordinator::Impl::load_journal() {
                               "journal holds an artefact that cannot be decoded: " +
                                   artifact.status().to_string());
         }
+        if (!belongs_here(artifact.value().envelope.federation)) {
+          return foreign(artifact.value().envelope.federation);
+        }
+        if (artifact.value().envelope.issuer.member.is_nil()) {
+          const ArtifactKind kind = artifact.value().envelope.kind;
+          const bool advanced = kind == ArtifactKind::MembershipFence ||
+                                kind == ArtifactKind::MembershipRetirement ||
+                                kind == ArtifactKind::EpochAdvance ||
+                                kind == ArtifactKind::ReconciliationComplete;
+          const Tick stamped = artifact.value().body.logical_time;
+          clock = std::max(clock, advanced ? tick_after(stamped) : stamped);
+        }
         artifacts.push_back(std::move(artifact.value()));
         break;
       }
@@ -318,8 +462,11 @@ Status FederationCoordinator::Impl::load_journal() {
           return Status::make(ErrorCode::Corrupt, "journal holds a lease that cannot be decoded: " +
                                                       lease.status().to_string());
         }
+        if (!belongs_here(lease.value().federation)) {
+          return foreign(lease.value().federation);
+        }
         highest_lease_sequence = std::max(highest_lease_sequence, record.sequence);
-        highest_tick = std::max(highest_tick, lease.value().issued_at.value());
+        clock = std::max(clock, tick_after(lease.value().issued_at));
         leases[lease.value().id] = std::move(lease.value());
         break;
       }
@@ -336,8 +483,14 @@ Status FederationCoordinator::Impl::load_journal() {
         if (!detail.has_value()) {
           return detail.status();
         }
-        revocations[LeaseId::from_bytes(id.value())] = {
-            static_cast<ReasonCode>(reason.value()), std::move(detail.value())};
+        Revocation& revocation = revocations[LeaseId::from_bytes(id.value())];
+        // Earlier versions took any number for a reason.
+        revocation.reason = reason.value() > static_cast<std::uint16_t>(ReasonCode::MaxReasonCode)
+                                ? ReasonCode::EvidenceUnknown
+                                : static_cast<ReasonCode>(reason.value());
+        revocation.detail = std::move(detail.value());
+        revocation.at = clock;
+        clock = tick_after(clock);
         break;
       }
       case JournalRecordType::RequestDecision: {
@@ -351,8 +504,12 @@ Status FederationCoordinator::Impl::load_journal() {
         entry.request = decision.value().request;
         entry.decision = decision.value().digest();
         entry.decided_at = decision.value().decided_at;
+        if (replay.size() >= kMaxReplayEntries) {
+          return Status::make(ErrorCode::BoundsExceeded,
+                              "journal holds more decided requests than the replay ledger");
+        }
         replay.push_back(entry);
-        highest_tick = std::max(highest_tick, decision.value().decided_at.value());
+        clock = std::max(clock, tick_after(decision.value().decided_at));
         break;
       }
       case JournalRecordType::CoordinatorIncarnation: {
@@ -368,7 +525,7 @@ Status FederationCoordinator::Impl::load_journal() {
         if (!value.has_value()) {
           return value.status();
         }
-        highest_tick = std::max(highest_tick, value.value());
+        clock = std::max(clock, Tick(value.value()));
         break;
       }
       case JournalRecordType::PartitionObservation: {
@@ -379,6 +536,7 @@ Status FederationCoordinator::Impl::load_journal() {
                                   observation.status().to_string());
         }
         observations[observation.value().observer] = std::move(observation.value());
+        clock = tick_after(clock);
         break;
       }
       case JournalRecordType::Policy: {
@@ -394,7 +552,10 @@ Status FederationCoordinator::Impl::load_journal() {
       }
       case JournalRecordType::FederationIdentity:
       case JournalRecordType::EpochState:
-        break;
+        continue;
+    }
+    if (!reader.expect_end().ok()) {
+      return Status::make(ErrorCode::Corrupt, "journal holds a record with trailing bytes");
     }
   }
   for (const auto& entry : revocations) {
@@ -406,16 +567,41 @@ Status FederationCoordinator::Impl::load_journal() {
                           "journal holds a revocation for a lease that is not in the history");
     }
     found->second.revoked = true;
-    found->second.revoked_at = Tick(highest_tick);
-    found->second.revoke_reason = entry.second.first;
-    found->second.revoke_detail = entry.second.second;
+    found->second.revoked_at = entry.second.at;
+    found->second.revoke_reason = entry.second.reason;
+    found->second.revoke_detail = entry.second.detail;
   }
-  tick = Tick(highest_tick);
+  tick = clock;
   // A restart always runs a fresh incarnation, so every lease issued by the
   // previous incarnation becomes historical evidence (LeaseState::StaleIssuer)
   // rather than live authority.
   incarnation = Incarnation(highest_incarnation + 1u);
   lease_sequence = highest_lease_sequence + 1u;
+  // Every recovered lease has ended with its issuer. The oldest ones beyond the
+  // bounds are the ones that had already made room for newer leases.
+  std::map<MemberId, std::vector<const AuthorityLease*>> held;
+  for (const auto& entry : leases) {
+    held[entry.second.holder.member].push_back(&entry.second);
+  }
+  std::vector<LeaseId> replaced;
+  for (auto& entry : held) {
+    if (entry.second.size() <= kMaxLeasesPerMember) {
+      continue;
+    }
+    std::stable_sort(entry.second.begin(), entry.second.end(),
+                     [](const AuthorityLease* a, const AuthorityLease* b) {
+                       return a->issued_at < b->issued_at;
+                     });
+    for (std::size_t i = 0; i + kMaxLeasesPerMember < entry.second.size(); ++i) {
+      replaced.push_back(entry.second[i]->id);
+    }
+  }
+  for (const LeaseId& id : replaced) {
+    leases.erase(id);
+  }
+  while (leases.size() > kMaxLeases) {
+    leases.erase(ended_lease_locked(nullptr, Epoch(), tick));
+  }
   if (fresh) {
     recovery_detail = "fresh journal created";
   }
@@ -486,17 +672,44 @@ Status FederationCoordinator::Impl::ensure_genesis() {
   return journal_append(JournalRecordType::Artifact, writer);
 }
 
-Status FederationCoordinator::Impl::record_decision_locked(const Artifact& artifact,
+Status FederationCoordinator::Impl::record_decision_locked(Artifact artifact,
                                                            std::vector<Artifact>& issued) {
   const Status status = artifact.validate(catalog);
   if (!status.ok()) {
     return status;
   }
-  if (has_evidence_locked(artifact.envelope.evidence)) {
-    return Status::success();
+  for (;;) {
+    const Artifact* present = nullptr;
+    std::size_t copies = 0;
+    for (const Artifact& existing : artifacts) {
+      if (existing.envelope.evidence == artifact.envelope.evidence) {
+        present = &existing;
+        ++copies;
+      }
+    }
+    if (copies == 0) {
+      break;
+    }
+    if (copies == 1 && same_decision(*present, artifact)) {
+      return Status::success();
+    }
+    // The identifier can be predicted, and something else was submitted under
+    // it. The decision still has to take effect, so it takes the next one.
+    const Digest next = digest_of(
+        [&](Writer& writer) { return writer.id16(artifact.envelope.evidence.bytes()); });
+    artifact.envelope.evidence = evidence_id_from(config.federation, next);
+  }
+  // Fencing always succeeds, so a fence is recorded beyond the bound as well.
+  if (artifacts.size() >= kMaxArtifacts &&
+      artifact.envelope.kind != ArtifactKind::MembershipFence) {
+    return Status::make(ErrorCode::CapacityExceeded,
+                        "the evidence set has reached its configured bound");
   }
   Writer writer;
   Status encoded = artifact.encode(writer);
+  if (encoded.ok()) {
+    encoded = check_readable<Artifact>(writer, "the decision record");
+  }
   if (!encoded.ok()) {
     return encoded;
   }
@@ -518,6 +731,7 @@ void FederationCoordinator::Impl::decide_locked(std::vector<Artifact>& issued) {
       return;
     }
     const FederationState state = std::move(derived.value());
+    const FederationPolicy& in_force = policy_in_force_locked(state);
 
     std::vector<MemberId> bootstrap_members;
     for (const Artifact& artifact : artifacts) {
@@ -552,7 +766,7 @@ void FederationCoordinator::Impl::decide_locked(std::vector<Artifact>& issued) {
       context.federation = config.federation;
       context.current_epoch = state.epoch;
       context.now = tick;
-      context.policy = &policy;
+      context.policy = &in_force;
       context.catalog = &catalog;
       context.partition = state.partition;
       context.reconciling = state.reconciling;
@@ -573,35 +787,47 @@ void FederationCoordinator::Impl::decide_locked(std::vector<Artifact>& issued) {
       envelope.issuer.epoch = state.epoch;
       envelope.issuer.issued_at = tick;
 
-      if (derivation.lifecycle == MemberLifecycleState::Proposed) {
-        const Artifact* proposal = nullptr;
-        for (const Artifact& artifact : for_member) {
-          if (artifact.envelope.kind != ArtifactKind::MembershipProposal) {
-            continue;
-          }
-          if (proposal == nullptr || artifact.envelope.evidence < proposal->envelope.evidence) {
-            proposal = &artifact;
-          }
-        }
-        if (proposal == nullptr) {
+      // The admission is derived from the evidence. The record is the audit entry
+      // of the constitution that was admitted, one for each of them.
+      const bool admitted = derivation.lifecycle == MemberLifecycleState::Admitted ||
+                            derivation.lifecycle == MemberLifecycleState::Active ||
+                            derivation.lifecycle == MemberLifecycleState::Degraded;
+      const Artifact* proposal = nullptr;
+      bool admission_recorded = false;
+      for (const Artifact& artifact : for_member) {
+        if (artifact.body.lineage != derivation.facts.lineage) {
           continue;
         }
-        const bool proposer_active =
-            std::find(active_members.begin(), active_members.end(),
-                      proposal->envelope.issuer.member) != active_members.end();
+        if (artifact.envelope.kind == ArtifactKind::MembershipAdmission &&
+            artifact.envelope.issuer.member.is_nil() &&
+            artifact.body.declared_identity.constitution ==
+                derivation.facts.admitted_identity.constitution) {
+          admission_recorded = true;
+        }
+        // The proposal the member was admitted on: the one that names the admitted
+        // constitution, by lowest evidence identifier, and never a self-proposal.
+        // A later one that nobody consented to has other parties.
+        if (artifact.envelope.kind != ArtifactKind::MembershipProposal ||
+            artifact.envelope.issuer.member == member.member ||
+            artifact.body.declaration.constitution.digest() !=
+                derivation.facts.admitted_identity.constitution) {
+          continue;
+        }
+        if (proposal == nullptr || artifact.envelope.evidence < proposal->envelope.evidence) {
+          proposal = &artifact;
+        }
+      }
+      if (admitted && !admission_recorded && proposal != nullptr) {
         const MultiPartyAssessment multi =
-            assess_multi_party(member.member, proposal->envelope.issuer.member, proposer_active,
-                               derivation.facts.endorsers, policy, false);
-        if (!multi.satisfied || !derivation.facts.acceptance_matches_declaration) {
-          continue;
-        }
+            assess_multi_party(member.member, proposal->envelope.issuer.member, true,
+                               derivation.facts.endorsers, in_force, false);
         ArtifactBody body;
-        body.declared_identity = derivation.facts.current_identity;
+        body.declared_identity = derivation.facts.admitted_identity;
         body.epoch = state.epoch;
         body.lineage = derivation.facts.lineage;
         body.parties = multi.parties;
-        body.required_endorsements = policy.required_endorsements();
-        body.required_distinct_parties = policy.required_distinct_parties();
+        body.required_endorsements = in_force.required_endorsements();
+        body.required_distinct_parties = in_force.required_distinct_parties();
         body.outcome = Outcome::Granted;
         body.reason_code = ReasonCode::MultiPartySatisfied;
         body.reason_text = "admitted by policy: " + std::to_string(multi.distinct_parties) +
@@ -621,7 +847,6 @@ void FederationCoordinator::Impl::decide_locked(std::vector<Artifact>& issued) {
                          digest_of_parties(body.parties));
         admission.evidence = evidence_id_from(config.federation, key);
         batch.push_back(Artifact::make(std::move(admission), std::move(body)));
-        continue;
       }
 
       // A member whose activation belongs to an earlier epoch is re-activated
@@ -657,13 +882,14 @@ void FederationCoordinator::Impl::decide_locked(std::vector<Artifact>& issued) {
     if (batch.empty()) {
       return;
     }
-    bool progressed = false;
+    // Only a record that was written is progress. A decision that is already on
+    // record can still look due when the evidence does not allow more.
+    const std::size_t recorded = issued.size();
     for (Artifact& artifact : batch) {
-      if (record_decision_locked(artifact, issued).ok()) {
-        progressed = true;
-      }
+      const Status status = record_decision_locked(std::move(artifact), issued);
+      (void)status;
     }
-    if (!progressed) {
+    if (issued.size() == recorded) {
       return;
     }
   }
@@ -675,27 +901,28 @@ Result<SubmissionOutcome> FederationCoordinator::Impl::admit_locked(const Artifa
 
   const Status validation = artifact.validate(catalog);
   if (!validation.ok()) {
+    ++rejected_artifacts;
     outcome.disposition = SubmissionDisposition::Invalid;
     outcome.reason = ReasonCode::ArtifactMalformed;
     outcome.detail = validation.to_string();
     return outcome;
   }
   if (artifact.envelope.federation != config.federation) {
+    ++rejected_artifacts;
     outcome.disposition = SubmissionDisposition::Rejected;
     outcome.reason = ReasonCode::FederationIdentityMismatch;
     outcome.detail = "artefact belongs to federation " + artifact.envelope.federation.to_string();
     return outcome;
   }
-  if (artifacts.size() >= kMaxArtifacts) {
-    outcome.disposition = SubmissionDisposition::Rejected;
-    outcome.reason = ReasonCode::LimitExceeded;
-    outcome.detail = "the evidence set has reached its configured bound";
-    return outcome;
-  }
 
   bool same_present = false;
   bool conflicting_present = false;
+  bool decision_present = false;
+  std::size_t of_subject = 0;
   for (const Artifact& existing : artifacts) {
+    if (existing.envelope.subject == artifact.envelope.subject) {
+      ++of_subject;
+    }
     if (existing.envelope.evidence != artifact.envelope.evidence) {
       continue;
     }
@@ -703,6 +930,7 @@ Result<SubmissionOutcome> FederationCoordinator::Impl::admit_locked(const Artifa
       same_present = true;
     } else {
       conflicting_present = true;
+      decision_present = decision_present || existing.envelope.issuer.member.is_nil();
     }
   }
   if (same_present) {
@@ -718,12 +946,51 @@ Result<SubmissionOutcome> FederationCoordinator::Impl::admit_locked(const Artifa
     return outcome;
   }
 
+  // A decision of the coordinator is not a claim that a second copy can put in
+  // doubt. Quarantining it would lift a fence or take the epoch back.
+  if (decision_present) {
+    ++rejected_artifacts;
+    outcome.disposition = SubmissionDisposition::Rejected;
+    outcome.reason = ReasonCode::EvidenceDuplicateConflicting;
+    outcome.detail = "evidence " + artifact.envelope.evidence.to_string() +
+                     " identifies a record of the coordinator, which stays in force";
+    return outcome;
+  }
+  std::string_view limit;
+  if (artifacts.size() >= kMaxArtifacts) {
+    limit = "the evidence set has reached its configured bound";
+  } else if (!artifact.envelope.subject.is_nil() && of_subject >= kMaxArtifactsPerMember) {
+    limit = "the evidence about this member has reached its configured bound";
+  } else if (!artifact.envelope.subject.is_nil() && of_subject == 0) {
+    // One member more than the bound and no state can be derived any more.
+    std::set<MemberId> subjects;
+    for (const Artifact& existing : artifacts) {
+      if (!existing.envelope.subject.is_nil()) {
+        subjects.insert(existing.envelope.subject);
+      }
+    }
+    if (subjects.size() >= kMaxMembers) {
+      limit = "the federation has reached its configured bound of members";
+    }
+  }
+  if (!limit.empty()) {
+    ++rejected_artifacts;
+    outcome.disposition = SubmissionDisposition::Rejected;
+    outcome.reason = ReasonCode::LimitExceeded;
+    outcome.detail = std::string(limit);
+    return outcome;
+  }
+
   // The artefact is recorded either way: when its identifier was already used
   // with different content, the derivation quarantines both copies and records
   // the disagreement rather than picking a winner.
   Writer writer;
-  const Status encoded = artifact.encode(writer);
+  Status encoded = artifact.encode(writer);
+  if (encoded.ok()) {
+    encoded = check_readable<Artifact>(writer, "the artefact");
+  }
   if (!encoded.ok()) {
+    ++rejected_artifacts;
     outcome.disposition = SubmissionDisposition::Invalid;
     outcome.reason = ReasonCode::ArtifactMalformed;
     outcome.detail = encoded.to_string();
@@ -731,15 +998,19 @@ Result<SubmissionOutcome> FederationCoordinator::Impl::admit_locked(const Artifa
   }
   const Status appended = journal_append(JournalRecordType::Artifact, writer);
   if (!appended.ok()) {
+    ++rejected_artifacts;
     outcome.disposition = SubmissionDisposition::Rejected;
     outcome.reason = ReasonCode::LimitExceeded;
     outcome.detail = "the artefact could not be persisted: " + appended.to_string();
     return outcome;
   }
   artifacts.push_back(artifact);
+  if (artifact.envelope.issuer.member.is_nil()) {
+    // Records of a coordinator drive the derived clock, so this one follows.
+    tick = std::max(tick, artifact.body.logical_time);
+  }
 
   if (conflicting_present) {
-    ++rejected_artifacts;
     outcome.disposition = SubmissionDisposition::Rejected;
     outcome.reason = ReasonCode::EvidenceDuplicateConflicting;
     outcome.detail = "evidence " + artifact.envelope.evidence.to_string() +
@@ -794,6 +1065,7 @@ Result<std::unique_ptr<FederationCoordinator>> FederationCoordinator::create(
   Impl& impl = *coordinator->impl_;
   impl.config = config;
   impl.policy = config.policy;
+  impl.policies.push_back(config.policy);
   impl.catalog = ScopeCatalog::builtin();
   impl.tick = config.initial_tick;
   impl.incarnation = Incarnation(1);
@@ -815,8 +1087,37 @@ Result<std::unique_ptr<FederationCoordinator>> FederationCoordinator::create(
 
 Status FederationCoordinator::start() {
   Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lifecycle(impl.lifecycle_mutex);
   if (impl.started.load(std::memory_order_acquire)) {
     return Status::make(ErrorCode::AlreadyExists, "the coordinator is already running");
+  }
+  bool closed = false;
+  {
+    std::lock_guard<std::mutex> lock(impl.mutex);
+    closed = impl.durable && !impl.journal.is_open();
+  }
+  if (closed) {
+    // stop() closed the journal. Starting again is a restart: the history is
+    // recovered from the file, under a fresh incarnation.
+    auto recovered = create(impl.config);
+    if (!recovered.has_value()) {
+      return recovered.status();
+    }
+    Impl& fresh = *recovered.value()->impl_;
+    std::lock_guard<std::mutex> lock(impl.mutex);
+    impl.artifacts = std::move(fresh.artifacts);
+    impl.leases = std::move(fresh.leases);
+    impl.observations = std::move(fresh.observations);
+    impl.replay = std::move(fresh.replay);
+    impl.tick = std::max(impl.tick, fresh.tick);
+    impl.incarnation = fresh.incarnation;
+    impl.lease_sequence = fresh.lease_sequence;
+    impl.policies.push_back(fresh.policies.back());
+    impl.journal = std::move(fresh.journal);
+    impl.journal_compact_at = fresh.journal_compact_at;
+    impl.journal_full_at = fresh.journal_full_at;
+    impl.recovery_detail = std::move(fresh.recovery_detail);
+    impl.recovery_diagnostics = std::move(fresh.recovery_diagnostics);
   }
   if (impl.config.listen) {
     auto listener = Listener::bind_loopback(impl.config.listen_port, impl.config.max_connections);
@@ -824,7 +1125,9 @@ Status FederationCoordinator::start() {
       return listener.status();
     }
     impl.listener = std::move(listener.value());
-    impl.stopping.store(false, std::memory_order_release);
+  }
+  impl.stopping.store(false, std::memory_order_release);
+  if (impl.config.listen) {
     // The accept thread adds workers as connections arrive, so the initial ones
     // are in place before it starts.
     impl.workers.reserve(impl.config.max_connections);
@@ -839,6 +1142,7 @@ Status FederationCoordinator::start() {
 
 Status FederationCoordinator::stop() {
   Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lifecycle(impl.lifecycle_mutex);
   if (!impl.started.exchange(false, std::memory_order_acq_rel)) {
     // Even when never started, a journal may be open and must be closed.
     std::lock_guard<std::mutex> lock(impl.mutex);
@@ -904,7 +1208,8 @@ Result<AuthorityDecision> FederationCoordinator::evaluate(const AuthorityRequest
     return derived.status();
   }
   const FederationState& state = derived.value();
-  AuthorityDecision decision = evaluate_authority(request, state, impl.policy, impl.catalog);
+  AuthorityDecision decision =
+      evaluate_authority(request, state, impl.policy_in_force_locked(state), impl.catalog);
   // Every decision that is not a malformed request is committed to the replay
   // ledger, including refusals: a repeated identifier must never be answered
   // differently.
@@ -927,6 +1232,9 @@ Result<AuthorityDecision> FederationCoordinator::evaluate(const AuthorityRequest
       }
       Writer writer;
       Status encoded = decision.encode(writer);
+      if (encoded.ok()) {
+        encoded = check_readable<AuthorityDecision>(writer, "the decision");
+      }
       if (!encoded.ok()) {
         return encoded;
       }
@@ -936,8 +1244,10 @@ Result<AuthorityDecision> FederationCoordinator::evaluate(const AuthorityRequest
         return appended;
       }
       impl.replay.push_back(entry);
+      // A repeated identifier leaves no record and moves nothing: a tick that is
+      // not on record would be lost at the next restart.
+      impl.next_tick_locked();
     }
-    impl.next_tick_locked();
   }
   return decision;
 }
@@ -973,7 +1283,7 @@ Result<AuthorityLease> FederationCoordinator::issue_lease(const LeaseRequest& re
                               "; a lease cannot grant authority that was never delegated");
     }
   }
-  const std::uint64_t maximum = impl.policy.max_lease_lifetime_ticks();
+  const std::uint64_t maximum = impl.policy_in_force_locked(state).max_lease_lifetime_ticks();
   const std::uint64_t lifetime =
       request.lifetime_ticks.is_zero() ? maximum : request.lifetime_ticks.value();
   if (lifetime == 0 || lifetime > maximum) {
@@ -985,18 +1295,39 @@ Result<AuthorityLease> FederationCoordinator::issue_lease(const LeaseRequest& re
   if (!checked_add_u64(impl.tick.value(), lifetime, deadline)) {
     return Status::make(ErrorCode::Overflow, "the lease deadline would overflow the logical clock");
   }
-  if (state.leases.size() >= kMaxLeases) {
-    return Status::make(ErrorCode::CapacityExceeded, "the lease table has reached its bound");
+  // At a bound, a lease that can no longer be spent makes room for the new one.
+  // Otherwise a member that renews its lease could one day never renew it again.
+  std::size_t held = 0;
+  for (const auto& entry : impl.leases) {
+    if (entry.second.holder.member == request.holder) {
+      ++held;
+    }
+  }
+  LeaseId replaced;
+  if (held >= kMaxLeasesPerMember) {
+    replaced = impl.ended_lease_locked(&member->current_identity, state.epoch, state.logical_time);
+    if (replaced.is_nil()) {
+      return Status::make(ErrorCode::CapacityExceeded,
+                          "the holder has reached its bound of live leases");
+    }
+  } else if (impl.leases.size() >= kMaxLeases) {
+    replaced = impl.ended_lease_locked(nullptr, state.epoch, state.logical_time);
+    if (replaced.is_nil()) {
+      return Status::make(ErrorCode::CapacityExceeded, "the lease table has reached its bound");
+    }
   }
 
   AuthorityLease lease;
-  // The identifier is derived from a counter that a restart re-seeds from the
-  // journal. A compacted journal can seed it lower than before, so a counter
-  // value whose identifier is already taken is skipped: a new lease never
-  // replaces an existing one.
+  // The identifier is derived from the incarnation and a counter. No later
+  // incarnation repeats it, not even when the lease was replaced and its record
+  // was compacted away: whoever still presents it finds nothing.
   for (;;) {
     const Digest id_digest = digest_of([&](Writer& writer) {
       Status status = writer.id16(impl.config.federation.bytes());
+      if (!status.ok()) {
+        return status;
+      }
+      status = writer.u64(impl.incarnation.value());
       if (!status.ok()) {
         return status;
       }
@@ -1033,12 +1364,18 @@ Result<AuthorityLease> FederationCoordinator::issue_lease(const LeaseRequest& re
 
   Writer writer;
   Status encoded = lease.encode(writer);
+  if (encoded.ok()) {
+    encoded = check_readable<AuthorityLease>(writer, "the lease");
+  }
   if (!encoded.ok()) {
     return encoded;
   }
   const Status appended = impl.journal_append(JournalRecordType::Lease, writer);
   if (!appended.ok()) {
     return appended;
+  }
+  if (!replaced.is_nil()) {
+    impl.leases.erase(replaced);
   }
   impl.leases[lease.id] = lease;
   ++impl.lease_sequence;
@@ -1058,10 +1395,9 @@ Status FederationCoordinator::revoke_lease(const LeaseId& lease, ReasonCode reas
     // Revocation is idempotent and is never undone.
     return Status::success();
   }
-  found->second.revoked = true;
-  found->second.revoked_at = impl.tick;
-  found->second.revoke_reason = reason;
-  found->second.revoke_detail = std::string(detail);
+  if (static_cast<std::uint16_t>(reason) > static_cast<std::uint16_t>(ReasonCode::MaxReasonCode)) {
+    return Status::make(ErrorCode::InvalidArgument, "the revocation reason is out of range");
+  }
   Writer writer;
   Status encoded = writer.id16(lease.bytes());
   if (encoded.ok()) {
@@ -1077,6 +1413,10 @@ Status FederationCoordinator::revoke_lease(const LeaseId& lease, ReasonCode reas
   if (!appended.ok()) {
     return appended;
   }
+  found->second.revoked = true;
+  found->second.revoked_at = impl.tick;
+  found->second.revoke_reason = reason;
+  found->second.revoke_detail = std::string(detail);
   impl.next_tick_locked();
   return Status::success();
 }
@@ -1090,14 +1430,66 @@ Status FederationCoordinator::report_observation(const MemberObservation& observ
   if (observation.peers.size() > kMaxMembersPerObservation) {
     return Status::make(ErrorCode::BoundsExceeded, "the observation covers too many peers");
   }
+  const auto held = impl.observations.find(observation.observer);
+  const auto older = [](const MemberObservation& a, const MemberObservation& b) {
+    if (a.epoch != b.epoch) {
+      return a.epoch < b.epoch;
+    }
+    if (a.observer_incarnation != b.observer_incarnation) {
+      return a.observer_incarnation < b.observer_incarnation;
+    }
+    return a.recorded_at < b.recorded_at;
+  };
+  if (held != impl.observations.end() && older(observation, held->second)) {
+    // Which report counts must not depend on which one arrives last. A report
+    // from the future, or of a run that is not the current one, proves nothing
+    // and does not stand in the way.
+    auto derived = impl.derive_locked();
+    if (!derived.has_value()) {
+      return derived.status();
+    }
+    const MemberState* observer = derived.value().find(observation.observer);
+    const bool superseded =
+        observer != nullptr &&
+        held->second.observer_incarnation != observer->current_identity.incarnation &&
+        observation.observer_incarnation == observer->current_identity.incarnation;
+    if (!superseded && held->second.epoch <= derived.value().epoch &&
+        held->second.recorded_at <= derived.value().logical_time) {
+      return Status::make(ErrorCode::OutOfRange,
+                          "a newer observation of this member is already held");
+    }
+  }
+  std::vector<MemberId> strangers;
+  if (held == impl.observations.end() && impl.observations.size() >= kMaxMembers) {
+    // The members fit into the bound. Reports of anybody else make room.
+    auto derived = impl.derive_locked();
+    if (!derived.has_value()) {
+      return derived.status();
+    }
+    for (const auto& entry : impl.observations) {
+      if (derived.value().find(entry.first) == nullptr) {
+        strangers.push_back(entry.first);
+      }
+    }
+    if (strangers.empty()) {
+      return Status::make(ErrorCode::CapacityExceeded,
+                          "the observation table has reached its configured bound");
+    }
+  }
   Writer writer;
   Status encoded = observation.encode(writer);
+  if (encoded.ok()) {
+    encoded = check_readable<MemberObservation>(writer, "the observation");
+  }
   if (!encoded.ok()) {
     return encoded;
   }
   const Status appended = impl.journal_append(JournalRecordType::PartitionObservation, writer);
   if (!appended.ok()) {
     return appended;
+  }
+  for (const MemberId& stranger : strangers) {
+    impl.observations.erase(stranger);
   }
   impl.observations[observation.observer] = observation;
   impl.next_tick_locked();
@@ -1112,13 +1504,16 @@ Status FederationCoordinator::advance_time(Tick to) {
                         "the logical clock only moves forward: current tick is " +
                             std::to_string(impl.tick.value()));
   }
-  impl.tick = to;
   Writer writer;
   Status encoded = writer.u64(to.value());
   if (!encoded.ok()) {
     return encoded;
   }
-  return impl.journal_append(JournalRecordType::TickHighWater, writer);
+  const Status appended = impl.journal_append(JournalRecordType::TickHighWater, writer);
+  if (appended.ok()) {
+    impl.tick = to;
+  }
+  return appended;
 }
 
 namespace {
@@ -1391,8 +1786,8 @@ CoordinatorStats FederationCoordinator::stats() const {
     stats.epoch = derived.value().epoch;
     stats.logical_time = derived.value().logical_time;
     stats.artifacts = derived.value().artifact_count;
-    stats.rejected_artifacts = derived.value().rejected_artifact_count;
-    stats.duplicate_artifacts = derived.value().duplicate_artifact_count;
+    stats.rejected_artifacts = derived.value().rejected_artifact_count + impl.rejected_artifacts;
+    stats.duplicate_artifacts = derived.value().duplicate_artifact_count + impl.duplicate_artifacts;
     stats.members = derived.value().member_count();
     stats.active_members = derived.value().active_member_count();
     stats.reconciling = derived.value().reconciling;
@@ -1411,7 +1806,11 @@ CoordinatorStats FederationCoordinator::stats() const {
   return stats;
 }
 
-const FederationPolicy& FederationCoordinator::policy() const { return impl_->policy; }
+const FederationPolicy& FederationCoordinator::policy() const {
+  const Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  return impl.policies.back();
+}
 
 const ScopeCatalog& FederationCoordinator::catalog() const { return impl_->catalog; }
 
@@ -1514,10 +1913,11 @@ void FederationCoordinator::worker_loop() {
       impl.queue_cv.wait(lock, [&impl] {
         return impl.stopping.load(std::memory_order_acquire) || !impl.queue.empty();
       });
+      if (impl.stopping.load(std::memory_order_acquire)) {
+        // What is still queued is closed by stop().
+        return;
+      }
       if (impl.queue.empty()) {
-        if (impl.stopping.load(std::memory_order_acquire)) {
-          return;
-        }
         continue;
       }
       socket = impl.queue.front();
@@ -1557,6 +1957,12 @@ void FederationCoordinator::serve(const std::shared_ptr<Socket>& socket) {
   Impl& impl = *impl_;
   {
     std::lock_guard<std::mutex> lock(impl.sockets_mutex);
+    // stop() sets the flag before it takes this mutex to shut the registered
+    // sockets down. A socket registered after that would be read for as long as
+    // its peer stays silent, and the worker would never be joined.
+    if (impl.stopping.load(std::memory_order_acquire)) {
+      return;
+    }
     impl.active_sockets.push_back(socket);
   }
   const auto unregister = [&impl, &socket]() {
@@ -1622,8 +2028,8 @@ void FederationCoordinator::serve(const std::shared_ptr<Socket>& socket) {
     welcome.coordinator = impl.config.node;
     welcome.coordinator_incarnation = impl.incarnation;
     welcome.logical_time = impl.tick;
-    welcome.policy_id = impl.policy.id;
-    welcome.policy_generation = impl.policy.generation;
+    welcome.policy_id = impl.policies.back().id;
+    welcome.policy_generation = impl.policies.back().generation;
     welcome.protocol_version = kWireProtocolVersion;
     auto derived = impl.derive_locked();
     if (derived.has_value()) {
@@ -1674,6 +2080,35 @@ Status FederationCoordinator::handle_message(const Message& message, Socket& soc
       auto artifact = decode_payload<Artifact>(message.span());
       if (!artifact.has_value()) {
         return artifact.status();
+      }
+      if (artifact_kind_requires_coordinator(artifact.value().envelope.kind) ||
+          artifact.value().envelope.issuer.member.is_nil()) {
+        // A connection speaks for members. A record of the coordinator is made
+        // here and never taken from one.
+        ArtifactResponse refused;
+        refused.code = ErrorCode::Refused;
+        refused.detail = "REJECTED: a " +
+                         std::string(to_string(artifact.value().envelope.kind)) +
+                         " record without a member that issued it, or of a kind that only the "
+                         "coordinator issues, is not accepted from a connection";
+        refused.artifact_digest = artifact.value().digest();
+        refused.outcome = Outcome::Refused;
+        refused.rejected = true;
+        {
+          std::lock_guard<std::mutex> lock(impl_->mutex);
+          ++impl_->rejected_artifacts;
+          auto derived = impl_->derive_locked();
+          if (derived.has_value()) {
+            refused.state_digest = derived.value().digest();
+            refused.artifact_count = derived.value().artifact_count;
+          }
+        }
+        Writer writer;
+        Status status = refused.encode(writer);
+        if (!status.ok()) {
+          return status;
+        }
+        return write_message(socket, MessageType::SubmitArtifactResult, writer.span());
       }
       auto outcome = submit_artifact(artifact.value());
       if (!outcome.has_value()) {
@@ -1857,15 +2292,15 @@ Status FederationCoordinator::handle_message(const Message& message, Socket& soc
       return write_message(socket, MessageType::SimpleResult, writer.span());
     }
     case MessageType::QueryArtifacts: {
-      auto list = artifacts();
-      if (!list.has_value()) {
-        return list.status();
-      }
       ArtifactListResponse response;
-      response.artifacts = list.value();
-      auto current = state();
-      if (current.has_value()) {
-        response.state_digest = current.value().digest();
+      {
+        // One lock for both, so that the digest belongs to this list.
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        response.artifacts = impl_->artifacts;
+        auto derived = impl_->derive_locked();
+        if (derived.has_value()) {
+          response.state_digest = derived.value().digest();
+        }
       }
       Writer writer;
       Status status = response.encode(writer);

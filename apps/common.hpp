@@ -4,7 +4,10 @@
 // Shared command-line helpers for the Fabric Federation tools.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,6 +16,7 @@
 #include "fabric_federation/coordinator.hpp"
 #include "fabric_federation/evidence.hpp"
 #include "fabric_federation/ids.hpp"
+#include "fabric_federation/net.hpp"
 #include "fabric_federation/scope.hpp"
 #include "fabric_federation/state.hpp"
 
@@ -26,6 +30,46 @@ struct Arguments {
   [[nodiscard]] std::uint64_t get_u64(std::string_view name, std::uint64_t fallback) const;
   [[nodiscard]] std::vector<std::string> get_all(std::string_view name) const;
 };
+
+// What one option of a program takes.
+enum class OptionKind : std::uint8_t { Flag, Text, Number };
+
+struct OptionRule {
+  std::string_view name;
+  OptionKind kind = OptionKind::Text;
+  std::uint64_t minimum = 0;
+  std::uint64_t maximum = 0xffffffffffffffffull;
+};
+
+// Reads a whole word as a decimal number between the two bounds. Signs, other
+// letters and numbers that do not fit are refused.
+[[nodiscard]] bool parse_number(std::string_view text, std::uint64_t minimum,
+                                std::uint64_t maximum, std::uint64_t& out);
+
+// Checks a whole command line against the options of a program, so that it is
+// refused before it has any effect: an option the program does not have, one
+// that is repeated, one without its value, a number that is not one or is out
+// of range, and a word that belongs to no option. The first `words` arguments
+// are not options.
+[[nodiscard]] fabric_federation::Status check_arguments(const Arguments& arguments,
+                                                        const std::vector<OptionRule>& rules,
+                                                        std::size_t words = 0);
+
+// Reads the next word of an operator command as a number. False when the word is
+// missing or is not a number as a whole; `present` tells the two apart.
+[[nodiscard]] bool next_number(std::istringstream& stream, std::uint64_t& out, bool& present);
+
+// True when a command has no words left.
+[[nodiscard]] bool command_ends(std::istringstream& stream);
+
+// Serves the newline-delimited operator channel, one connection after the other
+// and one command after the other, until `answer` has set `stopping`.
+void serve_operator_channel(fabric_federation::Listener& listener, std::atomic<bool>& stopping,
+                            const std::function<std::string(const std::string&)>& answer);
+
+// Writes out what is still buffered for standard output. False when any of the
+// output of this program could not be written.
+[[nodiscard]] bool output_written();
 
 // Parses "--name value" and "--flag" forms. A "--" terminator stops parsing.
 [[nodiscard]] Arguments parse_arguments(int argc, char* argv[], int first = 1);

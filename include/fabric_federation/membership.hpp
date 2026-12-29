@@ -53,6 +53,11 @@ struct MembershipContext {
   // The declarations those members were established with. A bootstrap member has
   // no proposal artefact, so its constitution comes from the genesis record.
   std::vector<MemberDeclaration> bootstrap_declarations;
+  // True for the coordinator, which asks what it still has to record: a member
+  // that satisfies everything but has no activation record for the current epoch
+  // is then ADMITTED. derive_state() passes false, because the derived state
+  // depends on the evidence and never on the decision records.
+  bool activation_record_required = true;
 };
 
 // Facts the derivation extracted from the artefact set for one member.
@@ -64,6 +69,7 @@ struct MembershipFacts {
   bool has_leave = false;
   bool has_fence = false;
   bool has_retirement = false;
+  // The member re-attested its current identity at the current epoch.
   bool has_reattestation = false;
   bool bootstrap = false;
   // The acceptance echoes exactly the identity in the proposal.
@@ -87,13 +93,16 @@ struct MembershipFacts {
   std::vector<Reason> reasons;
   std::vector<ConflictRecord> conflicts;
   std::vector<ArtifactKind> rejected_kinds;
+  // Decision records the evidence does not support. Reported, never applied.
+  std::vector<Reason> rejected_records;
+  // The latest epoch, not above the current one, that the member's own evidence
+  // supports: the epoch its admission was complete in, or its re-attestation.
   Epoch activation_epoch;
   Tick activation_tick;
   Epoch admitted_epoch;
   Epoch fence_epoch;
-  // Incarnations that once held an activation for this member and no longer do.
-  // They are fenced: the federation will not honour authority presented under
-  // them.
+  // Runs the member declared before its current one. They are fenced: the
+  // federation will not honour authority presented under them.
   std::vector<Incarnation> superseded_incarnations;
   ReasonCode fence_reason = ReasonCode::EvidenceUnknown;
   Digest admission_digest;

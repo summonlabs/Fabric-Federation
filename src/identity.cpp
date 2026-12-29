@@ -4,6 +4,8 @@
 
 #include <algorithm>
 
+#include "fabric_federation/text.hpp"
+
 namespace fabric_federation {
 namespace {
 
@@ -229,6 +231,21 @@ Status validate_constitution(const MemberConstitution& constitution, const Scope
   }
   if (constitution.description.size() > kMaxTextLength) {
     return Status::make(ErrorCode::BoundsExceeded, "constitution description is too long");
+  }
+  // What the decoder refuses is refused here as well. Otherwise the constitution
+  // is recorded and the record can never be read back.
+  if (!utf8_is_valid(constitution.description)) {
+    return Status::make(ErrorCode::InvalidArgument, "constitution description is not valid UTF-8");
+  }
+  for (const CapabilityStatement& statement : constitution.capabilities) {
+    if (statement.capability.empty()) {
+      return Status::make(ErrorCode::InvalidArgument, "a capability statement names no capability");
+    }
+  }
+  for (const CapabilityRequirement& requirement : constitution.requirements) {
+    if (requirement.max_version != 0 && requirement.max_version < requirement.min_version) {
+      return Status::make(ErrorCode::InvalidArgument, "capability version range is inverted");
+    }
   }
 
   // A member may not both keep and hand over the same authority.

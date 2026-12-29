@@ -33,6 +33,7 @@ number of records recovered, the good byte count and a diagnostic list.
 | Final record incomplete (torn tail) | `TORN_TAIL_RECOVERED` | yes, after truncating back to the last complete record |
 | Torn tail but truncation disabled | `TORN_TAIL_RECOVERED` | no |
 | Complete record fails its digest | `CORRUPT_RECORD` | **no** — the file is never silently rewritten |
+| Record length is damaged, with a record end behind it | `CORRUPT_RECORD` | no |
 | Record sequence not strictly increasing | `CORRUPT_RECORD` | no |
 | Unknown record type or newer record version | `UNSUPPORTED_RECORD` | no |
 | Header missing, short, or wrong magic/digest | `INVALID_HEADER` | no |

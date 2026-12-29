@@ -82,15 +82,19 @@ std::uint64_t DeterministicRng::range(std::uint64_t low, std::uint64_t high) noe
   if (high <= low) {
     return low;
   }
-  return low + below(high - low + 1ull);
+  const std::uint64_t span = high - low + 1ull;
+  // The full range has 2^64 values, which is zero in 64 bits.
+  return span == 0 ? next_u64() : low + below(span);
 }
 
 std::int64_t DeterministicRng::range_i64(std::int64_t low, std::int64_t high) noexcept {
   if (high <= low) {
     return low;
   }
-  const std::uint64_t span = static_cast<std::uint64_t>(high - low) + 1ull;
-  return low + static_cast<std::int64_t>(below(span));
+  // Computed unsigned: high - low does not fit an int64_t for wide ranges.
+  const std::uint64_t base = static_cast<std::uint64_t>(low);
+  const std::uint64_t span = static_cast<std::uint64_t>(high) - base + 1ull;
+  return static_cast<std::int64_t>(base + (span == 0 ? next_u64() : below(span)));
 }
 
 void DeterministicRng::fill_bytes(std::span<std::byte> out) noexcept {

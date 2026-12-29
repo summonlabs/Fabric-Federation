@@ -4,7 +4,7 @@
 // Versioned, integrity-checked, bounded, append-only persistence.
 //
 // Layout
-//   header : magic "FFEDJRNL" | u32 format_version | u32 flags | u32 header_size
+//   header : magic "FFEDJRNL" | u32 format_version | u32 flags
 //            | 32-byte sha256 over the preceding header bytes
 //   record : u32 payload_length | u16 record_type | u16 record_version
 //            | u64 sequence | payload | 32-byte sha256 over the record header

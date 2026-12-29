@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <map>
+#include <utility>
 
 namespace fabric_federation {
 namespace {
@@ -212,10 +213,24 @@ PartitionAssessment assess_partition(const std::vector<MemberId>& active_members
                                      Epoch current_epoch, Tick now, std::uint64_t freshness_ticks) {
   PartitionAssessment assessment;
 
-  std::vector<MemberId> members = active_members;
-  std::sort(members.begin(), members.end());
-  members.erase(std::unique(members.begin(), members.end()), members.end());
-  if (members.size() != active_incarnations.size()) {
+  // Member and incarnation belong together, so they are sorted together.
+  std::vector<std::pair<MemberId, Incarnation>> active;
+  bool consistent = active_members.size() == active_incarnations.size();
+  if (consistent) {
+    for (std::size_t i = 0; i < active_members.size(); ++i) {
+      active.emplace_back(active_members[i], active_incarnations[i]);
+    }
+    std::sort(active.begin(), active.end());
+    active.erase(std::unique(active.begin(), active.end()), active.end());
+  }
+  std::vector<MemberId> members;
+  for (const auto& entry : active) {
+    if (!members.empty() && members.back() == entry.first) {
+      consistent = false;
+    }
+    members.push_back(entry.first);
+  }
+  if (!consistent) {
     // A caller that supplies mismatched vectors gets the conservative answer.
     assessment.state = PartitionState::Indeterminate;
     assessment.evidence = EvidenceState::Invalid;
@@ -245,7 +260,7 @@ PartitionAssessment assess_partition(const std::vector<MemberId>& active_members
   std::map<MemberId, Incarnation> current_incarnation;
   std::map<MemberId, std::size_t> index_of;
   for (std::size_t i = 0; i < members.size(); ++i) {
-    current_incarnation[members[i]] = active_incarnations[i];
+    current_incarnation[members[i]] = active[i].second;
     index_of[members[i]] = i;
   }
 
@@ -257,6 +272,11 @@ PartitionAssessment assess_partition(const std::vector<MemberId>& active_members
       continue;
     }
     if (observation.epoch != current_epoch) {
+      stale.push_back(observation.observer);
+      continue;
+    }
+    if (observation.observer_incarnation != current_incarnation[observation.observer]) {
+      // A run that has been superseded confirms nothing about the current one.
       stale.push_back(observation.observer);
       continue;
     }
@@ -282,7 +302,12 @@ PartitionAssessment assess_partition(const std::vector<MemberId>& active_members
       }
       const PairKey key{observation.observer, peer.peer};
       auto existing = latest.find(key);
-      if (existing == latest.end() || existing->second.observed_at < peer.observed_at) {
+      // Two answers of the same tick are ordered by their content, so that the
+      // order in which they are held decides nothing; REACHABLE loses.
+      if (existing == latest.end() || existing->second.observed_at < peer.observed_at ||
+          (existing->second.observed_at == peer.observed_at &&
+           (existing->second.state != peer.state ? existing->second.state < peer.state
+                                                 : existing->second < peer))) {
         latest[key] = peer;
       }
     }
@@ -301,9 +326,9 @@ PartitionAssessment assess_partition(const std::vector<MemberId>& active_members
   for (const auto& entry : latest) {
     const std::size_t observer_index = index_of[entry.first.observer];
     const std::size_t peer_index = index_of[entry.first.peer];
-    referenced[observer_index] = true;
-    referenced[peer_index] = true;
     if (entry.second.state == ReachabilityState::Unreachable) {
+      referenced[observer_index] = true;
+      referenced[peer_index] = true;
       seen_unreachable[peer_index] = true;
       continue;
     }
@@ -316,6 +341,8 @@ PartitionAssessment assess_partition(const std::vector<MemberId>& active_members
       // running. Not usable as evidence about the current member.
       continue;
     }
+    referenced[observer_index] = true;
+    referenced[peer_index] = true;
     if (observer_index < peer_index) {
       candidate_pairs.emplace_back(observer_index, peer_index);
     }

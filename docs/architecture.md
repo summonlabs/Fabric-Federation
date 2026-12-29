@@ -70,9 +70,9 @@ arrived in.
    an empty federation; more than one is an ambiguous founder and is reported as such.
 3. **Policy.** The highest-generation policy record wins; otherwise the genesis policy;
    otherwise the configured policy.
-4. **Epoch and clock.** The epoch is one plus the highest epoch advance. The logical clock
-   is driven by the coordinator's own records; a member-supplied stamp never moves
-   federation time.
+4. **Epoch and clock.** The epoch starts at one and is the highest epoch an epoch advance
+   names. The logical clock is driven by the coordinator's own records; a member-supplied
+   stamp never moves federation time.
 5. **Standing fixpoint.** Membership is derived in rounds: a sponsor or endorser must itself
    be *established*, which starts from the bootstrap founder. The fixpoint converges
    monotonically and is bounded.
@@ -87,8 +87,8 @@ arrived in.
 Members report what they actually reached. `assess_partition` builds an edge between two
 active members only when **both** endpoints reported the other reachable *and* the reported
 incarnation matches the incarnation the federation currently believes is running. An
-observation from a previous epoch, or older than the policy's freshness bound, does not
-count. An active member covered by no usable observation makes the whole assessment
+observation from a previous epoch, from a superseded incarnation of the observer, or older
+than the policy's freshness bound, does not count. An active member covered by no usable observation makes the whole assessment
 `INDETERMINATE`.
 
 `SPLIT` and `INDETERMINATE` both suspend global-mutation authority for **every**

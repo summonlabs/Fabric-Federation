@@ -2,8 +2,13 @@
 // Copyright 2026 Summon Software Labs.
 #include "fabric_federation/member_runtime.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
+#include <functional>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #include "fabric_federation/protocol.hpp"
@@ -20,28 +25,91 @@ Digest digest_of(const std::function<Status(Writer&)>& fill) {
   return writer.sha256();
 }
 
-EvidenceId evidence_id_from(const FederationId& federation, const MemberId& member,
-                            ArtifactKind kind, const Digest& body_digest) {
-  const Digest digest = digest_of([&](Writer& writer) {
-    Status status = writer.id16(federation.bytes());
-    if (!status.ok()) {
-      return status;
-    }
-    status = writer.id16(member.bytes());
-    if (!status.ok()) {
-      return status;
-    }
-    status = writer.u16(static_cast<std::uint16_t>(kind));
-    if (!status.ok()) {
-      return status;
-    }
-    return writer.digest(body_digest);
-  });
+// Everything the artefact says is part of its identifier. The body alone is not
+// enough: a proposal repeated at a later tick has the same body and another
+// envelope, and one identifier for both would quarantine the two of them.
+EvidenceId evidence_id_of(const ArtifactEnvelope& envelope) {
+  const Digest digest = digest_of([&](Writer& writer) { return envelope.encode(writer); });
   std::array<std::uint8_t, 16> bytes{};
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     bytes[i] = digest.bytes()[i];
   }
   return EvidenceId::from_bytes(bytes);
+}
+
+// The object the coordinator's state document holds for one member, or nothing.
+std::string_view member_object(std::string_view json, const MemberId& member) {
+  const std::string start = "{\"member\":\"" + member.to_string() + "\",\"domain\":";
+  const std::size_t begin = json.find(start);
+  if (begin == std::string_view::npos) {
+    return {};
+  }
+  std::size_t depth = 0;
+  bool quoted = false;
+  for (std::size_t i = begin; i < json.size(); ++i) {
+    const char c = json[i];
+    if (quoted) {
+      if (c == '\\') {
+        ++i;
+      } else if (c == '"') {
+        quoted = false;
+      }
+    } else if (c == '"') {
+      quoted = true;
+    } else if (c == '{') {
+      ++depth;
+    } else if (c == '}' && --depth == 0) {
+      return json.substr(begin, i - begin + 1);
+    }
+  }
+  return {};
+}
+
+// What stands between `opening` and the next `closing`. The values read here are
+// names, scopes and identifiers, which hold neither quotes nor brackets.
+std::string_view between(std::string_view text, std::string_view opening, char closing) {
+  const std::size_t begin = text.find(opening);
+  if (begin == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t end = text.find(closing, begin + opening.size());
+  if (end == std::string_view::npos) {
+    return {};
+  }
+  return text.substr(begin + opening.size(), end - begin - opening.size());
+}
+
+// Takes the next quoted value off the front of `list`.
+bool next_quoted(std::string_view& list, std::string_view& value) {
+  const std::size_t begin = list.find('"');
+  if (begin == std::string_view::npos) {
+    return false;
+  }
+  const std::size_t end = list.find('"', begin + 1);
+  if (end == std::string_view::npos) {
+    return false;
+  }
+  value = list.substr(begin + 1, end - begin - 1);
+  list.remove_prefix(end + 1);
+  return true;
+}
+
+bool append_grants(std::string_view list, std::vector<ScopeGrant>& out) {
+  std::string_view value;
+  while (next_quoted(list, value)) {
+    const std::size_t colon = value.rfind(':');
+    if (colon == std::string_view::npos) {
+      return false;
+    }
+    auto scope = ScopeId::parse(value.substr(0, colon));
+    ScopeGrant grant;
+    if (!scope.has_value() || !parse_verb(value.substr(colon + 1), grant.verb)) {
+      return false;
+    }
+    grant.scope = std::move(scope.value());
+    out.push_back(std::move(grant));
+  }
+  return true;
 }
 
 }  // namespace
@@ -57,6 +125,10 @@ struct MemberFabricRuntime::Impl {
   // evidence. mark_stale() invalidates it; refresh() renews it.
   Epoch epoch{1};
   bool clock_current = false;
+  // The lineage of this membership, as far as it is known. A member that left
+  // and joined again is in a later one, and evidence for an earlier one is
+  // superseded.
+  Lineage lineage;
 
   Listener probe_listener;
   std::thread probe_thread;
@@ -64,10 +136,76 @@ struct MemberFabricRuntime::Impl {
   bool probe_open = false;
   // Guards what the probe thread shares with the thread that owns the runtime:
   // the connection it is answering, so that a stop can end a read that waits
-  // on a prober which sent nothing, and the coordinator client it reports
-  // from, which attach() and detach() replace.
+  // on a prober which sent nothing, and what it reports: the clock, the epoch
+  // and the incarnation of this member.
   std::mutex probe_mutex;
   Socket* probe_peer = nullptr;
+
+  // Takes over the clock and the epoch the coordinator just reported.
+  void note_clock(const DigestResponse& reported) {
+    std::lock_guard<std::mutex> lock(probe_mutex);
+    tick = reported.logical_time;
+    epoch = reported.epoch;
+  }
+
+  // Called before every artefact is built so that evidence never carries a
+  // stale epoch.
+  Status refresh_clock() {
+    auto digest = client.query_digest();
+    if (!digest.has_value()) {
+      clock_current = false;
+      return digest.status();
+    }
+    note_clock(digest.value());
+    clock_current = true;
+    return Status::success();
+  }
+
+  // Connects to the coordinator and takes over its clock. A failure leaves the
+  // member detached.
+  Status connect() {
+    auto connected = CoordinatorClient::connect(config.coordinator, config.federation, config.node,
+                                                config.incarnation);
+    {
+      std::lock_guard<std::mutex> lock(probe_mutex);
+      attached = connected.has_value();
+      if (!attached) {
+        return connected.status();
+      }
+      client = std::move(connected.value());
+      tick = client.welcome().logical_time;
+    }
+    const Status refreshed = refresh_clock();
+    if (!refreshed.ok()) {
+      std::lock_guard<std::mutex> lock(probe_mutex);
+      attached = false;
+    }
+    return refreshed;
+  }
+
+  // Asks the coordinator for the lineage it holds for this member. A member
+  // process that was started again does not know it otherwise.
+  void learn_lineage() {
+    if (!attached) {
+      return;
+    }
+    auto response = client.query_state();
+    if (!response.has_value()) {
+      // The state of a large federation does not fit into an answer, and the
+      // coordinator ends the connection then. What is known stays.
+      const Status again = connect();
+      (void)again;
+      return;
+    }
+    const std::string_view digits =
+        between(member_object(response.value().json, config.constitution.member),
+                "\"lineage\":", ',');
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    if (!digits.empty() && parsed.ec == std::errc()) {
+      lineage = Lineage(value);
+    }
+  }
   // The port the probe listener actually bound. When the configuration asks for
   // an ephemeral port, the first bind chooses one and later binds reuse it, so
   // closing and reopening the listener does not silently move the endpoint that
@@ -107,49 +245,28 @@ Result<std::unique_ptr<MemberFabricRuntime>> MemberFabricRuntime::create(
   return runtime;
 }
 
-namespace {
-
-// Refreshes the member's cached clock and epoch from the coordinator. Called
-// before every artefact is built so that evidence never carries a stale epoch.
-Status refresh_clock(CoordinatorClient& client, Tick& tick, Epoch& epoch, bool& current) {
-  auto digest = client.query_digest();
-  if (!digest.has_value()) {
-    current = false;
-    return digest.status();
-  }
-  tick = digest.value().logical_time;
-  epoch = digest.value().epoch;
-  current = true;
-  return Status::success();
-}
-
-}  // namespace
-
 Status MemberFabricRuntime::attach() {
   Impl& impl = *impl_;
   if (impl.attached) {
-    return Status::success();
+    // A coordinator that went away took the connection with it. Only a
+    // connection that still answers counts as attached.
+    if (impl.client.ping().ok()) {
+      return Status::success();
+    }
+    const Status dropped = detach();
+    (void)dropped;
   }
-  auto client = CoordinatorClient::connect(impl.config.coordinator, impl.config.federation,
-                                           impl.config.node, impl.config.incarnation);
-  if (!client.has_value()) {
-    return client.status();
+  // An attach that fails leaves the member detached, so that the next one does
+  // the missing part instead of reporting success.
+  Status status = impl.connect();
+  if (status.ok() && impl.config.listen_for_probes && !impl.probe_open) {
+    status = start_probe_listener();
   }
-  {
-    std::lock_guard<std::mutex> lock(impl.probe_mutex);
-    impl.client = std::move(client.value());
-    impl.attached = true;
-    impl.tick = impl.client.welcome().logical_time;
+  if (!status.ok()) {
+    const Status dropped = detach();
+    (void)dropped;
   }
-  impl.epoch = impl.epoch;
-  const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
-  if (!refreshed.ok()) {
-    return refreshed;
-  }
-  if (impl.config.listen_for_probes && !impl.probe_open) {
-    return start_probe_listener();
-  }
-  return Status::success();
+  return status;
 }
 
 Status MemberFabricRuntime::detach() {
@@ -227,9 +344,7 @@ Result<Artifact> MemberFabricRuntime::build_proposal(const MemberDeclaration& ca
                                             candidate.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence =
-      evidence_id_from(impl.config.federation, impl.config.constitution.member,
-                       ArtifactKind::MembershipProposal, artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -245,9 +360,7 @@ Result<Artifact> MemberFabricRuntime::build_acceptance(Lineage lineage) const {
                                             impl.config.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence =
-      evidence_id_from(impl.config.federation, impl.config.constitution.member,
-                       ArtifactKind::MembershipAcceptance, artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -264,9 +377,7 @@ Result<Artifact> MemberFabricRuntime::build_endorsement(const MemberDeclaration&
                                             candidate.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence = evidence_id_from(
-      impl.config.federation, impl.config.constitution.member,
-      ArtifactKind::MembershipEndorsement, artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -275,15 +386,14 @@ Result<Artifact> MemberFabricRuntime::build_reattestation() const {
   ArtifactBody body;
   body.declaration = make_declaration(impl.config, impl.tick);
   body.declared_identity = body.declaration.identity();
+  body.lineage = impl.lineage;
   body.epoch = impl.epoch;
   ArtifactEnvelope envelope = make_envelope(impl.config, impl.tick,
                                             ArtifactKind::MemberReattestation,
                                             impl.config.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence = evidence_id_from(
-      impl.config.federation, impl.config.constitution.member, ArtifactKind::MemberReattestation,
-      artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -302,15 +412,14 @@ Result<Artifact> MemberFabricRuntime::build_delegation_declaration(
   body.declaration.constitution = updated;
   body.declared_identity = body.declaration.identity();
   body.delegated_terms = terms;
+  body.lineage = impl.lineage;
   body.epoch = impl.epoch;
   ArtifactEnvelope envelope = make_envelope(impl.config, impl.tick,
                                             ArtifactKind::DelegationDeclaration,
                                             impl.config.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence = evidence_id_from(
-      impl.config.federation, impl.config.constitution.member,
-      ArtifactKind::DelegationDeclaration, artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -331,9 +440,7 @@ Result<Artifact> MemberFabricRuntime::build_withdrawal(const std::vector<ScopeGr
                                             impl.config.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence = evidence_id_from(
-      impl.config.federation, impl.config.constitution.member, ArtifactKind::DelegationWithdrawal,
-      artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -351,9 +458,7 @@ Result<Artifact> MemberFabricRuntime::build_leave(Lineage lineage, ReasonCode re
                                             impl.config.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence = evidence_id_from(
-      impl.config.federation, impl.config.constitution.member, ArtifactKind::MembershipLeave,
-      artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -372,9 +477,7 @@ Result<Artifact> MemberFabricRuntime::build_self_fence(Lineage lineage, ReasonCo
                                             impl.config.constitution.member);
   envelope.issuer.epoch = impl.epoch;
   Artifact artifact = Artifact::make(std::move(envelope), std::move(body));
-  artifact.envelope.evidence = evidence_id_from(
-      impl.config.federation, impl.config.constitution.member, ArtifactKind::MembershipFence,
-      artifact.body.digest());
+  artifact.envelope.evidence = evidence_id_of(artifact.envelope);
   return artifact;
 }
 
@@ -390,7 +493,7 @@ Result<ArtifactResponse> MemberFabricRuntime::submit(const Artifact& artifact) {
   }
   auto response = impl.client.submit(artifact);
   if (response.has_value()) {
-    const Status after = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status after = impl.refresh_clock();
     (void)after;
   }
   return response;
@@ -400,7 +503,7 @@ Result<ArtifactResponse> MemberFabricRuntime::propose(const MemberDeclaration& c
                                                       Lineage lineage) {
   Impl& impl = *impl_;
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -415,7 +518,7 @@ Result<ArtifactResponse> MemberFabricRuntime::propose(const MemberDeclaration& c
 Result<ArtifactResponse> MemberFabricRuntime::accept(Lineage lineage) {
   Impl& impl = *impl_;
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -424,14 +527,18 @@ Result<ArtifactResponse> MemberFabricRuntime::accept(Lineage lineage) {
   if (!artifact.has_value()) {
     return artifact.status();
   }
-  return submit(artifact.value());
+  auto response = submit(artifact.value());
+  if (response.has_value() && !response.value().rejected) {
+    impl.lineage = lineage;
+  }
+  return response;
 }
 
 Result<ArtifactResponse> MemberFabricRuntime::endorse(const MemberDeclaration& candidate,
                                                       Lineage lineage) {
   Impl& impl = *impl_;
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -445,8 +552,9 @@ Result<ArtifactResponse> MemberFabricRuntime::endorse(const MemberDeclaration& c
 
 Result<ArtifactResponse> MemberFabricRuntime::reattest() {
   Impl& impl = *impl_;
+  impl.learn_lineage();
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -461,8 +569,9 @@ Result<ArtifactResponse> MemberFabricRuntime::reattest() {
 Result<ArtifactResponse> MemberFabricRuntime::declare_delegation(
     const std::vector<DelegationTerms>& terms) {
   Impl& impl = *impl_;
+  impl.learn_lineage();
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -478,7 +587,7 @@ Result<ArtifactResponse> MemberFabricRuntime::withdraw(const std::vector<ScopeGr
                                                        Lineage lineage) {
   Impl& impl = *impl_;
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -493,7 +602,7 @@ Result<ArtifactResponse> MemberFabricRuntime::withdraw(const std::vector<ScopeGr
 Result<ArtifactResponse> MemberFabricRuntime::leave(Lineage lineage) {
   Impl& impl = *impl_;
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -510,7 +619,7 @@ Result<ArtifactResponse> MemberFabricRuntime::self_fence(Lineage lineage, Reason
                                                          std::string_view detail) {
   Impl& impl = *impl_;
   if (impl.attached) {
-    const Status refreshed = refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+    const Status refreshed = impl.refresh_clock();
     if (!refreshed.ok()) {
       return refreshed;
     }
@@ -529,12 +638,32 @@ Result<ArtifactResponse> MemberFabricRuntime::restart_with_new_incarnation(
     return Status::make(ErrorCode::InvalidArgument,
                         "a restart must use a strictly greater incarnation");
   }
-  impl.config.incarnation = new_incarnation;
-  auto artifact = build_reattestation();
+  impl.learn_lineage();
+  if (impl.attached) {
+    const Status refreshed = impl.refresh_clock();
+    if (!refreshed.ok()) {
+      return refreshed;
+    }
+  }
+  // The member runs as the new incarnation once the coordinator has accepted
+  // it. A refused restart changes nothing and can be repeated.
+  const Incarnation previous = impl.config.incarnation;
+  const auto artifact = [&] {
+    std::lock_guard<std::mutex> lock(impl.probe_mutex);
+    impl.config.incarnation = new_incarnation;
+    auto built = build_reattestation();
+    impl.config.incarnation = previous;
+    return built;
+  }();
   if (!artifact.has_value()) {
     return artifact.status();
   }
-  return submit(artifact.value());
+  auto response = submit(artifact.value());
+  if (response.has_value() && !response.value().rejected) {
+    std::lock_guard<std::mutex> lock(impl.probe_mutex);
+    impl.config.incarnation = new_incarnation;
+  }
+  return response;
 }
 
 AuthorityDecision MemberFabricRuntime::evaluate_local(const ScopeGrant& grant) const {
@@ -552,7 +681,7 @@ Result<AuthorityDecision> MemberFabricRuntime::request_authority(const ScopeGran
   if (!digest.has_value()) {
     return digest.status();
   }
-  impl.tick = digest.value().logical_time;
+  impl.note_clock(digest.value());
   AuthorityRequest request;
   request.id = RequestId::random();
   request.federation = impl.config.federation;
@@ -565,7 +694,7 @@ Result<AuthorityDecision> MemberFabricRuntime::request_authority(const ScopeGran
   if (decision.has_value()) {
     auto after = impl.client.query_digest();
     if (after.has_value()) {
-      impl.tick = after.value().logical_time;
+      impl.note_clock(after.value());
     }
   }
   return decision;
@@ -578,7 +707,7 @@ Result<DigestResponse> MemberFabricRuntime::coordinator_digest() {
   }
   auto digest = impl.client.query_digest();
   if (digest.has_value()) {
-    impl.tick = digest.value().logical_time;
+    impl.note_clock(digest.value());
   }
   return digest;
 }
@@ -594,18 +723,51 @@ Result<MemberStatus> MemberFabricRuntime::status() {
   }
   MemberStatus status;
   status.federation_state_digest = response.value().state_digest;
-  const auto found = response.value().json.find(impl.config.constitution.member.to_string());
-  if (found == std::string::npos) {
-    status.lifecycle = MemberLifecycleState::Absent;
+  const std::string_view found =
+      member_object(response.value().json, impl.config.constitution.member);
+  if (!found.empty()) {
+    const std::string_view lifecycle = between(found, "\"lifecycle\":\"", '"');
+    bool known = false;
+    for (int i = 0; i <= static_cast<int>(MemberLifecycleState::Retired) && !known; ++i) {
+      const auto candidate = static_cast<MemberLifecycleState>(i);
+      if (to_string(candidate) == lifecycle) {
+        status.lifecycle = candidate;
+        known = true;
+      }
+    }
+    if (!known ||
+        !append_grants(between(found, "\"federation_authority\":[", ']'),
+                       status.federation_authority) ||
+        !append_grants(between(found, "\"withheld\":[", ']'), status.withheld) ||
+        !append_grants(between(found, "\"withheld_global_mutation\":[", ']'), status.withheld)) {
+      return Status::make(ErrorCode::ProtocolViolation,
+                          "the coordinator's state document cannot be read");
+    }
+    canonicalize_grants(status.withheld);
+    // Distinct members that contributed; the coordinator's own records name none.
+    std::vector<std::string_view> parties;
+    std::string_view contributors = between(found, "\"contributors\":[", ']');
+    constexpr std::string_view kMemberKey = "\"member\":\"";
+    for (std::size_t at = contributors.find(kMemberKey); at != std::string_view::npos;
+         at = contributors.find(kMemberKey)) {
+      contributors.remove_prefix(at + kMemberKey.size());
+      const std::string_view party = contributors.substr(0, contributors.find('"'));
+      if (party != MemberId().to_string() &&
+          std::find(parties.begin(), parties.end(), party) == parties.end()) {
+        parties.push_back(party);
+      }
+    }
+    status.contributing_parties = parties.size();
   }
   status.identity = identity();
   status.local_authority = impl.config.constitution.retained;
   auto digest = impl.client.query_digest();
-  if (digest.has_value()) {
-    status.epoch = digest.value().epoch;
-    status.logical_time = digest.value().logical_time;
-    impl.tick = digest.value().logical_time;
+  if (!digest.has_value()) {
+    return digest.status();
   }
+  status.epoch = digest.value().epoch;
+  status.logical_time = digest.value().logical_time;
+  impl.note_clock(digest.value());
   return status;
 }
 
@@ -628,7 +790,7 @@ MemberObservation MemberFabricRuntime::probe_peers(const std::vector<PeerTarget>
   Impl& impl = *impl_;
   if (impl.attached) {
     const Status refreshed =
-        refresh_clock(impl.client, impl.tick, impl.epoch, impl.clock_current);
+        impl.refresh_clock();
     if (!refreshed.ok()) {
       impl.clock_current = false;
     }
@@ -682,6 +844,12 @@ MemberObservation MemberFabricRuntime::probe_peers(const std::vector<PeerTarget>
       observation.peers.push_back(std::move(entry));
       continue;
     }
+    if (probe.value().federation != impl.config.federation) {
+      entry.state = ReachabilityState::Unknown;
+      entry.detail = "the peer at this endpoint belongs to a different federation";
+      observation.peers.push_back(std::move(entry));
+      continue;
+    }
     if (probe.value().member != target.member) {
       entry.state = ReachabilityState::Unknown;
       entry.detail = "the peer at this endpoint reports a different member identity";
@@ -724,11 +892,18 @@ Status MemberFabricRuntime::start_probe_listener() {
   impl.probe_stopping.store(false, std::memory_order_release);
   impl.probe_thread = std::thread([this] {
     Impl& state = *impl_;
+    std::size_t consecutive_failures = 0;
     while (!state.probe_stopping.load(std::memory_order_acquire) && state.probe_listener.valid()) {
       auto accepted = state.probe_listener.accept();
       if (!accepted.has_value()) {
-        break;
+        // One prober that went away before it was accepted does not end the
+        // service for the others. A listener that only fails does.
+        if (++consecutive_failures > 64) {
+          break;
+        }
+        continue;
       }
+      consecutive_failures = 0;
       Socket& peer = accepted.value();
       {
         std::lock_guard<std::mutex> lock(state.probe_mutex);
@@ -751,14 +926,14 @@ Status MemberFabricRuntime::start_probe_listener() {
         ProbeResponse response;
         response.federation = state.config.federation;
         response.member = state.config.constitution.member;
-        response.incarnation = state.config.incarnation;
         response.node = state.config.node;
         response.constitution = state.config.constitution.digest();
         {
           std::lock_guard<std::mutex> lock(state.probe_mutex);
+          response.incarnation = state.config.incarnation;
           response.logical_time = state.tick;
           if (state.attached) {
-            response.epoch = state.client.welcome().epoch;
+            response.epoch = state.epoch;
           }
         }
         Writer writer;

@@ -13,9 +13,9 @@ reason, so a decision can always be explained rather than guessed at.
 | 6 | The scope is in the catalogue | `UNSUPPORTED` | `SCOPE_UNKNOWN_TO_CATALOGUE` |
 | 7 | The member is known | `UNKNOWN` | `IDENTITY_MEMBER_UNKNOWN` |
 | 8 | Lifecycle holds federation authority | `FENCED`/`REFUSED`/`INCOMPLETE`/`UNKNOWN` | membership reasons |
-| 9 | Generation, incarnation and digest all match | `FENCED` (authority held) or `STALE` | `IDENTITY_*_STALE` |
+| 9 | Generation, incarnation and digest all match | `FENCED` (authority held) or `STALE`; `REFUSED` when the domain differs | `IDENTITY_*_STALE`, `IDENTITY_DOMAIN_MISMATCH` |
 | 10 | No conflict covers the grant | `CONFLICTING` | `DELEGATION_CONFLICT_CONTAINED` |
-| 11 | The grant is delegated and not withheld | `REFUSED`/`FENCED`/`DEGRADED` | `SCOPE_NOT_DELEGATED`, `DELEGATION_WITHDRAWN`, `SCOPE_DELEGATION_FORBIDDEN_BY_POLICY`, partition or degraded reasons |
+| 11 | The grant is delegated and not withheld | `REFUSED`/`FENCED`/`DEGRADED` | `SCOPE_NOT_DELEGATED` (with `SCOPE_VERB_NOT_DELEGATED` when only other verbs are delegated), `DELEGATION_WITHDRAWN`, `DELEGATION_EXPIRED`, `DELEGATION_PRECEDENCE_CONFIGURED`, `SCOPE_DELEGATION_FORBIDDEN_BY_POLICY`, partition or degraded reasons |
 | 12 | A lease is valid, bound to this identity, and covers the grant (when policy requires one) | `REFUSED`/`FENCED`/`STALE` | `LEASE_*` |
 | 13 | Global-mutation authority is not suspended | `FENCED` | `PARTITION_*` |
 | 14 | A degraded member may mutate | `DEGRADED` | `MEMBERSHIP_DEGRADED_OBSERVATION_GAP` |

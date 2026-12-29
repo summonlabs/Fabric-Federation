@@ -34,3 +34,22 @@ if(FFED_BUILD_TOOLS)
     FFED_CLI_BIN="$<TARGET_FILE:ffed-cli>")
   add_dependencies(ffed_test_multiprocess ffed-coordinator ffed-member ffed-cli)
 endif()
+
+# One program per subject of the contract. Those that start the tools need them.
+foreach(subject IN ITEMS journal codec transport protocol coordinator restart authority lease state evidence member tools process)
+  set(name test_contract_${subject})
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/${name}.cpp")
+    continue()
+  endif()
+  if(subject MATCHES "^(tools|process)$" AND NOT FFED_BUILD_TOOLS)
+    continue()
+  endif()
+  ffed_add_test(${name} contract/contract_main.cpp contract/end_children.cpp contract/${name}.cpp)
+  if(FFED_BUILD_TOOLS)
+    target_compile_definitions(${name} PRIVATE
+      FFED_COORDINATOR_BIN="$<TARGET_FILE:ffed-coordinator>"
+      FFED_MEMBER_BIN="$<TARGET_FILE:ffed-member>"
+      FFED_CLI_BIN="$<TARGET_FILE:ffed-cli>")
+    add_dependencies(${name} ffed-coordinator ffed-member ffed-cli)
+  endif()
+endforeach()

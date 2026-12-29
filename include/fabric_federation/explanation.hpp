@@ -184,7 +184,16 @@ struct Contribution {
     if (a.constitution != b.constitution) {
       return a.constitution < b.constitution;
     }
-    return a.evidence < b.evidence;
+    if (a.evidence != b.evidence) {
+      return a.evidence < b.evidence;
+    }
+    if (a.epoch != b.epoch) {
+      return a.epoch < b.epoch;
+    }
+    if (a.identity_current != b.identity_current) {
+      return b.identity_current;
+    }
+    return a.note < b.note;
   }
   friend bool operator==(const Contribution& a, const Contribution& b) noexcept {
     return a.member == b.member && a.role == b.role && a.generation == b.generation &&

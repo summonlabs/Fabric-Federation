@@ -29,6 +29,33 @@ bool holds_authority(MemberLifecycleState state) {
   return lifecycle_holds_federation_authority(state);
 }
 
+// The reasons the evaluator itself can add after the member's own. That room is
+// kept free, so the reason that decided the question is never the one lost.
+constexpr std::size_t kReasonsOfTheEvaluator = 16;
+
+// Which rule suspends global-mutation authority right now. Only a rule the
+// policy enables can be named: a federation that is reconciling and split, with
+// the reconciling rule disabled, is suspended by the split.
+bool global_mutation_suspended(const FederationState& state, const FederationPolicy& policy,
+                               ReasonCode& code) {
+  if (state.reconciling && policy.suspend_global_mutation_while_reconciling()) {
+    code = ReasonCode::PartitionReconcilingSuspendsGlobalMutation;
+    return true;
+  }
+  if (!policy.suspend_global_mutation_on_partition()) {
+    return false;
+  }
+  if (state.partition.state == PartitionState::Split) {
+    code = ReasonCode::PartitionSplitSuspendsGlobalMutation;
+    return true;
+  }
+  if (state.partition.state == PartitionState::Indeterminate) {
+    code = ReasonCode::PartitionIndeterminateSuspendsGlobalMutation;
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 Status AuthorityRequest::encode(Writer& writer) const {
@@ -379,9 +406,17 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
 
   // ---- 2. replay fence -----------------------------------------------------
   if (state.has_replay(request.id)) {
+    std::string first_decision;
+    for (const ReplayEntry& entry : state.replay_ledger) {
+      if (entry.request == request.id) {
+        first_decision = entry.decision.to_hex();
+        break;
+      }
+    }
     explanation.add(ReasonCode::RequestReplayed,
-                    "request " + request.id.to_string() +
-                        " was already decided; a repeated identifier never grants fresh authority");
+                    "request " + request.id.to_string() + " was already decided (decision " +
+                        first_decision +
+                        "); a repeated identifier never grants fresh authority");
     return finish(Outcome::Replayed, EvidenceState::Known,
                   "the request identifier is already in the replay ledger");
   }
@@ -438,18 +473,39 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
   decision.lifecycle = member_state->lifecycle;
   decision.effective_authority = member_state->federation_authority;
   for (const Contribution& contribution : member_state->contributing_parties) {
+    if (explanation.contributions.size() >= kMaxContributionsPerDecision) {
+      explanation.limit_reached = true;
+      break;
+    }
     explanation.contributions.push_back(contribution);
   }
   for (const ConflictRecord& conflict : member_state->conflicts) {
     explanation.conflicts.push_back(conflict);
   }
-  for (const Reason& reason : member_state->reasons) {
+  // An explanation carries a bounded number of reasons. The member's own are the
+  // ones that are cut, and the cut is reported.
+  std::vector<Reason> member_reasons = member_state->reasons;
+  std::sort(member_reasons.begin(), member_reasons.end());
+  member_reasons.erase(std::unique(member_reasons.begin(), member_reasons.end()),
+                       member_reasons.end());
+  if (member_reasons.size() > kMaxReasonsPerDecision - kReasonsOfTheEvaluator) {
+    member_reasons.resize(kMaxReasonsPerDecision - kReasonsOfTheEvaluator);
+    explanation.limit_reached = true;
+  }
+  for (const Reason& reason : member_reasons) {
     explanation.reasons.push_back(reason);
   }
+  // A contribution is current when the party that made it still presents the
+  // revision it is bound to. The coordinator's own records name no member.
   for (Contribution& contribution : explanation.contributions) {
+    if (contribution.member.is_nil()) {
+      continue;
+    }
+    const MemberState* party = state.find(contribution.member);
     contribution.identity_current =
-        contribution.member == member_state->member &&
-        contribution.constitution == member_state->current_identity.constitution;
+        party != nullptr && contribution.generation == party->current_identity.generation &&
+        contribution.incarnation == party->current_identity.incarnation &&
+        contribution.constitution == party->current_identity.constitution;
   }
 
   EvidenceState evidence = member_state->evidence;
@@ -473,8 +529,12 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
                       "authority was untouched");
       return finish(Outcome::Fenced, evidence, "the member has left the federation");
     case MemberLifecycleState::Fenced:
-      explanation.add(ReasonCode::MembershipFencedByOrder,
-                      "a fence is in force for this member");
+      // A generation change without fresh consent fences as well; no order was
+      // given then, and the member's own reasons say so.
+      if (!explanation.has(ReasonCode::GenerationChangeRequiresReconsent)) {
+        explanation.add(ReasonCode::MembershipFencedByOrder,
+                        "a fence is in force for this member");
+      }
       return finish(Outcome::Fenced, evidence, "federation authority is fenced for this member");
     case MemberLifecycleState::Active:
     case MemberLifecycleState::Degraded:
@@ -490,8 +550,10 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
     switch (mismatch) {
       case IdentityMismatch::Member:
       case IdentityMismatch::Domain:
-        explanation.add(ReasonCode::IdentityMemberUnknown,
-                        "presented member/domain does not match the recorded member");
+        explanation.add(ReasonCode::IdentityDomainMismatch,
+                        "presented domain " + request.actor.domain.to_string() +
+                            " is not the domain recorded for the member, " +
+                            member_state->current_identity.domain.to_string());
         return finish(Outcome::Refused, EvidenceState::Invalid,
                       "the presented identity names a different member");
       case IdentityMismatch::Generation:
@@ -571,7 +633,8 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
       }
     }
     if (withheld_global) {
-      const ReasonCode code = withholding_reason(state, request.requested);
+      ReasonCode code = withholding_reason(state, request.requested);
+      (void)global_mutation_suspended(state, policy, code);
       explanation.add(code, "global-mutation authority over " + request.requested.to_string() +
                                 " is suspended");
       return finish(Outcome::Fenced, EvidenceState::Stale,
@@ -585,21 +648,56 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
       }
     }
     if (delegated_but_withheld) {
+      bool expired = false;
+      std::uint64_t expired_at = 0;
+      for (const DelegationTerms& terms : member_state->delegated_terms) {
+        if (terms.grant != request.requested) {
+          continue;
+        }
+        expired = !terms.not_after.is_zero() && state.logical_time > terms.not_after;
+        if (!expired) {
+          break;
+        }
+        expired_at = std::max(expired_at, terms.not_after.value());
+      }
+      if (expired) {
+        explanation.add(ReasonCode::DelegationExpired,
+                        "the delegation of " + request.requested.to_string() +
+                            " expired at tick " + std::to_string(expired_at));
+        return finish(Outcome::Refused, EvidenceState::Known,
+                      "the member's delegation of this grant has expired");
+      }
+      // Degradation withholds mutating verbs only. Any other grant that is
+      // delegated, live, undisputed and still withheld belongs to the claimant
+      // the configured precedence names.
+      const bool withheld_by_degradation =
+          member_state->lifecycle == MemberLifecycleState::Degraded &&
+          (request.requested.verb == AuthorityVerb::Mutate ||
+           request.requested.verb == AuthorityVerb::Administer);
+      if (!withheld_by_degradation) {
+        explanation.add(ReasonCode::DelegationPrecedenceConfigured,
+                        request.requested.to_string() +
+                            " is held by another claimant under the configured precedence");
+        return finish(Outcome::Refused, EvidenceState::Known,
+                      "configured precedence awards this grant to another claimant");
+      }
       explanation.add(ReasonCode::MembershipDegradedObservationGap,
                       "the grant is delegated but currently withheld from this member");
       return finish(Outcome::Degraded, EvidenceState::Indeterminate,
                     "the grant is withheld while the federation is degraded");
     }
-    const bool ever_delegated = [&] {
+    const bool other_verb_delegated = [&] {
       for (const DelegationTerms& terms : member_state->delegated_terms) {
-        if (terms.grant.verb == request.requested.verb &&
+        if (terms.grant.verb != request.requested.verb &&
             terms.grant.scope.covers(request.requested.scope)) {
           return true;
         }
       }
       return false;
     }();
-    if (ever_delegated) {
+    if (other_verb_delegated) {
+      explanation.add(ReasonCode::ScopeNotDelegated,
+                      "the member never delegated " + request.requested.to_string());
       explanation.add(ReasonCode::ScopeVerbNotDelegated,
                       request.requested.to_string() +
                           " is delegated for other verbs but not for this one");
@@ -651,7 +749,8 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
     if (view->state != LeaseState::Valid) {
       explanation.add(view->reason, "lease " + view->id.to_string() + " is " +
                                         std::string(fabric_federation::to_string(view->state)));
-      const Outcome outcome = (view->state == LeaseState::Revoked)
+      const Outcome outcome = (view->state == LeaseState::Revoked ||
+                               view->state == LeaseState::HolderMismatch)
                                   ? Outcome::Fenced
                                   : (view->state == LeaseState::ScopeNotCovered
                                          ? Outcome::Refused
@@ -695,7 +794,11 @@ AuthorityDecision evaluate_authority(const AuthorityRequest& request, const Fede
                     "global-mutation authority is suspended because partition evidence is "
                     "incomplete");
     }
-    explanation.add(ReasonCode::PartitionConnected, "the active set is mutually reachable");
+    // A policy that does not suspend lets a split federation pass here. That is
+    // no evidence of reachability.
+    if (state.partition.state == PartitionState::Connected) {
+      explanation.add(ReasonCode::PartitionConnected, "the active set is mutually reachable");
+    }
   }
 
   // ---- 11. degraded membership --------------------------------------------

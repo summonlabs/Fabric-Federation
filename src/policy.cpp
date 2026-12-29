@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <set>
 
+#include "fabric_federation/text.hpp"
+
 namespace fabric_federation {
 namespace {
 
@@ -16,6 +18,30 @@ void sort_unique(std::vector<T>& items) {
 
 constexpr std::uint64_t kDefaultMaxLeaseLifetimeTicks = 100000;
 constexpr std::uint64_t kDefaultObservationFreshnessTicks = 100000;
+
+// The first and the last enabled rule of a kind in canonical order, which is the
+// order of the rule identifiers. The digest covers the canonical order only, so
+// an answer that followed the declaration order would differ between two
+// policies with the same digest.
+const PolicyRule* first_rule(const std::vector<PolicyRule>& rules, PolicyRuleKind kind) {
+  const PolicyRule* found = nullptr;
+  for (const PolicyRule& rule : rules) {
+    if (rule.enabled && rule.kind == kind && (found == nullptr || rule.id < found->id)) {
+      found = &rule;
+    }
+  }
+  return found;
+}
+
+const PolicyRule* last_rule(const std::vector<PolicyRule>& rules, PolicyRuleKind kind) {
+  const PolicyRule* found = nullptr;
+  for (const PolicyRule& rule : rules) {
+    if (rule.enabled && rule.kind == kind && (found == nullptr || found->id < rule.id)) {
+      found = &rule;
+    }
+  }
+  return found;
+}
 
 }  // namespace
 
@@ -294,20 +320,16 @@ const PolicyRule* FederationPolicy::find_rule(const RuleId& rule_id) const {
 
 std::size_t FederationPolicy::required_endorsements() const {
   std::size_t value = 1;
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::RequireEndorsements) {
-      value = static_cast<std::size_t>(rule.value);
-    }
+  if (const PolicyRule* rule = last_rule(rules, PolicyRuleKind::RequireEndorsements)) {
+    value = static_cast<std::size_t>(rule->value);
   }
   return value > kMaxRequiredEndorsements ? kMaxRequiredEndorsements : value;
 }
 
 std::size_t FederationPolicy::required_distinct_parties() const {
   std::size_t value = 2;
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::RequireDistinctParties) {
-      value = static_cast<std::size_t>(rule.value);
-    }
+  if (const PolicyRule* rule = last_rule(rules, PolicyRuleKind::RequireDistinctParties)) {
+    value = static_cast<std::size_t>(rule->value);
   }
   if (value < 2) {
     value = 2;
@@ -339,78 +361,49 @@ bool FederationPolicy::lease_required(const ScopeGrant& grant) const {
 }
 
 std::uint64_t FederationPolicy::max_lease_lifetime_ticks() const {
-  std::uint64_t value = kDefaultMaxLeaseLifetimeTicks;
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::MaxLeaseLifetimeTicks) {
-      value = rule.value;
-    }
-  }
-  return value;
+  const PolicyRule* rule = last_rule(rules, PolicyRuleKind::MaxLeaseLifetimeTicks);
+  return rule != nullptr ? rule->value : kDefaultMaxLeaseLifetimeTicks;
 }
 
 bool FederationPolicy::reconsent_on_generation_change() const {
-  bool reconsent = true;
-  for (const PolicyRule& rule : rules) {
-    if (!rule.enabled) {
-      continue;
-    }
-    if (rule.kind == PolicyRuleKind::RequireReconsentOnGenerationChange) {
-      reconsent = rule.value != 0;
-    } else if (rule.kind == PolicyRuleKind::AllowGenerationChangeWithoutReconsent) {
-      reconsent = rule.value == 0;
-    }
+  const PolicyRule* require =
+      last_rule(rules, PolicyRuleKind::RequireReconsentOnGenerationChange);
+  const PolicyRule* allow =
+      last_rule(rules, PolicyRuleKind::AllowGenerationChangeWithoutReconsent);
+  if (allow != nullptr && (require == nullptr || require->id < allow->id)) {
+    return allow->value == 0;
   }
-  return reconsent;
+  return require == nullptr || require->value != 0;
 }
 
 bool FederationPolicy::suspend_global_mutation_on_partition() const {
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::SuspendGlobalMutationOnPartition) {
-      return rule.value != 0;
-    }
-  }
-  return true;
+  const PolicyRule* rule = first_rule(rules, PolicyRuleKind::SuspendGlobalMutationOnPartition);
+  return rule == nullptr || rule->value != 0;
 }
 
 bool FederationPolicy::suspend_global_mutation_while_reconciling() const {
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::SuspendGlobalMutationWhileReconciling) {
-      return rule.value != 0;
-    }
-  }
-  return true;
+  const PolicyRule* rule =
+      first_rule(rules, PolicyRuleKind::SuspendGlobalMutationWhileReconciling);
+  return rule == nullptr || rule->value != 0;
 }
 
 bool FederationPolicy::require_mutual_reachability() const {
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::RequireMutualReachability) {
-      return rule.value != 0;
-    }
-  }
-  return true;
+  const PolicyRule* rule = first_rule(rules, PolicyRuleKind::RequireMutualReachability);
+  return rule == nullptr || rule->value != 0;
 }
 
 bool FederationPolicy::require_reattestation_after_partition() const {
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::RequireReattestationAfterPartition) {
-      return rule.value != 0;
-    }
-  }
-  return true;
+  const PolicyRule* rule = first_rule(rules, PolicyRuleKind::RequireReattestationAfterPartition);
+  return rule == nullptr || rule->value != 0;
 }
 
 std::uint64_t FederationPolicy::observation_freshness_ticks() const {
-  std::uint64_t value = kDefaultObservationFreshnessTicks;
-  for (const PolicyRule& rule : rules) {
-    if (rule.enabled && rule.kind == PolicyRuleKind::ObservationFreshnessTicks) {
-      value = rule.value;
-    }
-  }
-  return value;
+  const PolicyRule* rule = last_rule(rules, PolicyRuleKind::ObservationFreshnessTicks);
+  return rule != nullptr ? rule->value : kDefaultObservationFreshnessTicks;
 }
 
 const std::vector<MemberId>* FederationPolicy::precedence_for(const ScopeGrant& grant) const {
-  const std::vector<MemberId>* best = nullptr;
+  const PolicyRule* best = nullptr;
   for (const PolicyRule& rule : rules) {
     if (!rule.enabled || rule.kind != PolicyRuleKind::PrecedenceForGrant) {
       continue;
@@ -421,11 +414,11 @@ const std::vector<MemberId>* FederationPolicy::precedence_for(const ScopeGrant& 
     // A verb-specific rule is expressed by leaving scope empty and naming the
     // grant scope exactly; the first matching rule in canonical order wins so
     // the result does not depend on declaration order.
-    if (best == nullptr) {
-      best = &rule.members;
+    if (best == nullptr || rule.id < best->id) {
+      best = &rule;
     }
   }
-  return best;
+  return best != nullptr ? &best->members : nullptr;
 }
 
 std::vector<CapabilityRequirement> FederationPolicy::mandatory_capabilities() const {
@@ -446,6 +439,14 @@ Status validate_policy(const FederationPolicy& policy) {
   }
   if (policy.rules.size() > kMaxPolicyRules) {
     return Status::make(ErrorCode::BoundsExceeded, "policy has too many rules");
+  }
+  // What the encoder or the decoder refuses is refused here as well. Otherwise
+  // the policy is recorded and the record can never be read back.
+  if (policy.description.size() > kMaxTextLength) {
+    return Status::make(ErrorCode::BoundsExceeded, "policy description is too long");
+  }
+  if (!utf8_is_valid(policy.description)) {
+    return Status::make(ErrorCode::InvalidArgument, "policy description is not valid UTF-8");
   }
   // Duplicate detection runs on the policy as supplied: canonicalisation
   // removes duplicates, so checking afterwards would hide exactly the mistake
@@ -472,6 +473,17 @@ Status validate_policy(const FederationPolicy& policy) {
   for (const PolicyRule& rule : canonical.rules) {
     if (rule.description.size() > kMaxShortTextLength) {
       return Status::make(ErrorCode::BoundsExceeded, "policy rule description is too long");
+    }
+    if (!utf8_is_valid(rule.description)) {
+      return Status::make(ErrorCode::InvalidArgument,
+                          "policy rule description is not valid UTF-8");
+    }
+    if (rule.members.size() > kMaxMembers) {
+      return Status::make(ErrorCode::BoundsExceeded, "policy rule names too many members");
+    }
+    if (rule.capability.max_version != 0 &&
+        rule.capability.max_version < rule.capability.min_version) {
+      return Status::make(ErrorCode::InvalidArgument, "capability version range is inverted");
     }
     if (rule.kind == PolicyRuleKind::RequireEndorsements &&
         rule.value > kMaxRequiredEndorsements) {

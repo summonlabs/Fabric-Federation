@@ -131,8 +131,9 @@ struct PartitionAssessment {
 //     and the observed incarnation matches the member's current incarnation
 //     (this is the mutual-reachability rule; it is a conservative reading of
 //     one-directional evidence, not a failure detector),
-//   * an observation from a previous epoch, or older than the configured
-//     freshness bound, does not count,
+//   * an observation from a previous epoch, from a superseded incarnation of
+//     the observer, or older than the configured freshness bound, does not
+//     count,
 //   * an active member with no usable observation at all makes the whole
 //     assessment INDETERMINATE.
 [[nodiscard]] FFED_API PartitionAssessment assess_partition(

@@ -13,6 +13,15 @@ void sort_unique(std::vector<T>& items) {
   items.erase(std::unique(items.begin(), items.end()), items.end());
 }
 
+// True when the items are sorted and free of duplicates, so that they can be
+// encoded as they are.
+template <class T>
+bool is_canonical(const std::vector<T>& items) {
+  return std::adjacent_find(items.begin(), items.end(), [](const T& a, const T& b) {
+           return !(a < b);
+         }) == items.end();
+}
+
 }  // namespace
 
 std::string_view to_string(CompatibilityState state) noexcept {
@@ -183,6 +192,12 @@ void canonicalize_requirements(std::vector<CapabilityRequirement>& requirements)
 
 Status encode_statements(Writer& writer, const std::vector<CapabilityStatement>& statements,
                          std::size_t max_count) {
+  // The encoding is that of the set: insertion order cannot reach the bytes.
+  if (!is_canonical(statements)) {
+    std::vector<CapabilityStatement> sorted = statements;
+    canonicalize_statements(sorted);
+    return encode_statements(writer, sorted, max_count);
+  }
   Status status = writer.count(statements.size(), max_count);
   if (!status.ok()) {
     return status;
@@ -215,6 +230,11 @@ Result<std::vector<CapabilityStatement>> decode_statements(Reader& reader, std::
 
 Status encode_requirements(Writer& writer, const std::vector<CapabilityRequirement>& requirements,
                            std::size_t max_count) {
+  if (!is_canonical(requirements)) {
+    std::vector<CapabilityRequirement> sorted = requirements;
+    canonicalize_requirements(sorted);
+    return encode_requirements(writer, sorted, max_count);
+  }
   Status status = writer.count(requirements.size(), max_count);
   if (!status.ok()) {
     return status;

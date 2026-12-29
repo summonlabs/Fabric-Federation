@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <string_view>
+#include <tuple>
 
 namespace fabric_federation {
 namespace {
@@ -25,6 +27,67 @@ template <class T>
 void sort_unique(std::vector<T>& items) {
   std::sort(items.begin(), items.end());
   items.erase(std::unique(items.begin(), items.end()), items.end());
+}
+
+// Replay entries are ordered by request alone; the whole content decides here, so
+// that two entries for one request cannot leave their order of arrival behind.
+bool replay_before(const ReplayEntry& a, const ReplayEntry& b) {
+  if (a.request != b.request) {
+    return a.request < b.request;
+  }
+  if (a.decision != b.decision) {
+    return a.decision < b.decision;
+  }
+  return a.decided_at < b.decided_at;
+}
+
+bool lease_view_before(const LeaseView& a, const LeaseView& b) {
+  return std::tie(a.id, a.holder, a.holder_incarnation, a.holder_generation, a.issued_epoch,
+                  a.not_after, a.state, a.reason, a.revoked, a.scopes) <
+         std::tie(b.id, b.holder, b.holder_incarnation, b.holder_generation, b.issued_epoch,
+                  b.not_after, b.state, b.reason, b.revoked, b.scopes);
+}
+
+// Sorts and de-duplicates a reason list, cuts every detail to the length the
+// canonical form allows and the list to its bound. Returns true when entries had
+// to be left out, which the list then says itself.
+bool bound_reasons(std::vector<Reason>& reasons, std::string_view truncated) {
+  for (Reason& reason : reasons) {
+    if (reason.detail.size() > kMaxShortTextLength) {
+      std::size_t length = kMaxShortTextLength;
+      while (length > 0 && (static_cast<unsigned char>(reason.detail[length]) & 0xC0u) == 0x80u) {
+        --length;
+      }
+      reason.detail.resize(length);
+    }
+  }
+  std::sort(reasons.begin(), reasons.end());
+  reasons.erase(std::unique(reasons.begin(), reasons.end()), reasons.end());
+  if (reasons.size() <= kMaxReasonsPerDecision) {
+    return false;
+  }
+  reasons.resize(kMaxReasonsPerDecision - 1);
+  Reason reason;
+  reason.code = ReasonCode::LimitExceeded;
+  reason.detail = std::string(truncated);
+  reasons.push_back(std::move(reason));
+  std::sort(reasons.begin(), reasons.end());
+  return true;
+}
+
+// The digest describes whatever the coordinator holds. Its bounds are enforced
+// where evidence comes in, so a count above one of them, for example from an
+// older journal, must not leave the state without a digest.
+Status digest_count(Writer& writer, std::size_t count, std::size_t bound) {
+  return writer.count(count, std::max(count, bound));
+}
+
+bool withdrawn_by(const MemberState& member, const ScopeGrant& grant) {
+  return grants_cover(member.withdrawn_grants, grant);
+}
+
+bool expired(const DelegationTerms& terms, Tick now) {
+  return !terms.not_after.is_zero() && now > terms.not_after;
 }
 
 struct GrantClaim {
@@ -92,7 +155,8 @@ Status encode_member_state(Writer& writer, const MemberState& member) {
   if (!status.ok()) {
     return status;
   }
-  status = encode_grants(writer, member.withdrawn_grants, kMaxScopesPerMember);
+  status = encode_grants(writer, member.withdrawn_grants,
+                         std::max(member.withdrawn_grants.size(), kMaxScopesPerMember));
   if (!status.ok()) {
     return status;
   }
@@ -111,7 +175,7 @@ Status encode_member_state(Writer& writer, const MemberState& member) {
   std::vector<Incarnation> incarnations = member.fenced_incarnations;
   std::sort(incarnations.begin(), incarnations.end());
   incarnations.erase(std::unique(incarnations.begin(), incarnations.end()), incarnations.end());
-  status = writer.count(incarnations.size(), kMaxMembers);
+  status = digest_count(writer, incarnations.size(), kMaxMembers);
   if (!status.ok()) {
     return status;
   }
@@ -124,7 +188,7 @@ Status encode_member_state(Writer& writer, const MemberState& member) {
   std::vector<LeaseId> leases = member.lease_ids;
   std::sort(leases.begin(), leases.end());
   leases.erase(std::unique(leases.begin(), leases.end()), leases.end());
-  status = writer.count(leases.size(), kMaxLeasesPerMember);
+  status = digest_count(writer, leases.size(), kMaxLeasesPerMember);
   if (!status.ok()) {
     return status;
   }
@@ -142,7 +206,9 @@ Status encode_member_state(Writer& writer, const MemberState& member) {
   if (!status.ok()) {
     return status;
   }
-  status = writer.u64(member.admitted_epoch.value());
+  // The place of the epoch an admission record named. Whether a coordinator
+  // wrote one is not part of the logical state.
+  status = writer.u64(0);
   if (!status.ok()) {
     return status;
   }
@@ -167,18 +233,10 @@ Status encode_member_state(Writer& writer, const MemberState& member) {
       return status;
     }
   }
-  std::vector<ArtifactKind> rejected = member.rejected_kinds;
-  std::sort(rejected.begin(), rejected.end());
-  rejected.erase(std::unique(rejected.begin(), rejected.end()), rejected.end());
-  status = writer.count(rejected.size(), kMaxArtifactsPerMember);
+  // The place of the rejected decision records: bookkeeping, like the counters.
+  status = writer.count(0, kMaxArtifactsPerMember);
   if (!status.ok()) {
     return status;
-  }
-  for (const ArtifactKind kind : rejected) {
-    status = writer.u16(static_cast<std::uint16_t>(kind));
-    if (!status.ok()) {
-      return status;
-    }
   }
   return Status::success();
 }
@@ -252,8 +310,8 @@ Status encode_federation_state(Writer& writer, const FederationState& state) {
   }
 
   std::vector<LeaseView> leases = state.leases;
-  std::sort(leases.begin(), leases.end());
-  status = writer.count(leases.size(), kMaxLeases);
+  std::sort(leases.begin(), leases.end(), lease_view_before);
+  status = digest_count(writer, leases.size(), kMaxLeases);
   if (!status.ok()) {
     return status;
   }
@@ -296,15 +354,16 @@ Status encode_federation_state(Writer& writer, const FederationState& state) {
     }
   }
 
-  status = encode_conflicts(writer, state.conflicts, kMaxConflicts);
+  status = encode_conflicts(writer, state.conflicts,
+                            std::max(state.conflicts.size(), kMaxConflicts));
   if (!status.ok()) {
     return status;
   }
 
   std::vector<ReplayEntry> ledger = state.replay_ledger;
-  std::sort(ledger.begin(), ledger.end());
+  std::sort(ledger.begin(), ledger.end(), replay_before);
   ledger.erase(std::unique(ledger.begin(), ledger.end()), ledger.end());
-  status = writer.count(ledger.size(), kMaxReplayEntries);
+  status = digest_count(writer, ledger.size(), kMaxReplayEntries);
   if (!status.ok()) {
     return status;
   }
@@ -365,80 +424,104 @@ Status encode_federation_state(Writer& writer, const FederationState& state) {
       return status;
     }
   }
+  // Which members the assessment misses. Left out when there are none and when
+  // nobody was observed at all, which the partition state above says already.
+  const PartitionAssessment& partition = state.partition;
+  std::size_t assessed = 0;
+  for (const PartitionComponent& component : components) {
+    assessed += component.members.size();
+  }
+  if (!partition.unreachable.empty() || !partition.stale_observations.empty() ||
+      (!partition.unobserved.empty() && partition.unobserved.size() != assessed)) {
+    for (const std::vector<MemberId>* list :
+         {&partition.unreachable, &partition.unobserved, &partition.stale_observations}) {
+      std::vector<MemberId> sorted = *list;
+      sort_unique(sorted);
+      status = writer.count(sorted.size(), kMaxMembers);
+      if (!status.ok()) {
+        return status;
+      }
+      for (const MemberId& member : sorted) {
+        status = writer.id16(member.bytes());
+        if (!status.ok()) {
+          return status;
+        }
+      }
+    }
+  }
   return Status::success();
 }
 
 struct PreparedArtifacts {
   std::vector<Artifact> accepted;
+  // Everything that was not applied, copies included.
   std::vector<Reason> rejected;
+  // The part of it that belongs to the state. A repeated identical copy does
+  // not: the state is a function of the evidence set.
+  std::vector<Reason> refused;
   std::size_t duplicates = 0;
   std::vector<ConflictRecord> conflicts;
 };
 
 PreparedArtifacts prepare_artifacts(const DerivationInputs& inputs, const ScopeCatalog& catalog) {
   PreparedArtifacts prepared;
-  std::map<EvidenceId, const Artifact*> by_id;
-  std::set<EvidenceId> quarantined;
+  std::map<EvidenceId, std::vector<const Artifact*>> by_id;
   for (const Artifact& artifact : inputs.artifacts) {
-    const auto existing = by_id.find(artifact.envelope.evidence);
-    if (existing == by_id.end()) {
-      by_id[artifact.envelope.evidence] = &artifact;
-      continue;
-    }
-    ++prepared.duplicates;
-    if (existing->second->digest() == artifact.digest()) {
-      Reason reason;
-      reason.code = ReasonCode::EvidenceDuplicateIdentical;
-      reason.detail = "evidence " + artifact.envelope.evidence.to_string() +
-                      " arrived more than once with identical content";
-      prepared.rejected.push_back(std::move(reason));
-      continue;
-    }
-    // The same identifier with different content is equivocation. Neither copy
-    // is applied: the federation records the disagreement instead of guessing.
-    quarantined.insert(artifact.envelope.evidence);
-    ConflictRecord conflict;
-    conflict.grant = ScopeGrant{};
-    conflict.kind = ConflictKind::DuplicateEvidence;
-    conflict.claimants.push_back(existing->second->envelope.issuer.member);
-    conflict.claimants.push_back(artifact.envelope.issuer.member);
-    conflict.detail = "evidence " + artifact.envelope.evidence.to_string() +
-                      " was presented twice with different content; both copies are quarantined";
-    prepared.conflicts.push_back(std::move(conflict));
-    Reason reason;
-    reason.code = ReasonCode::EvidenceDuplicateConflicting;
-    reason.detail = conflict.detail;
-    prepared.rejected.push_back(std::move(reason));
+    by_id[artifact.envelope.evidence].push_back(&artifact);
   }
+  const auto refuse = [&prepared](ReasonCode code, std::string detail) {
+    Reason reason;
+    reason.code = code;
+    reason.detail = std::move(detail);
+    prepared.refused.push_back(reason);
+    prepared.rejected.push_back(std::move(reason));
+  };
 
   for (const auto& entry : by_id) {
-    if (quarantined.count(entry.first) != 0) {
-      continue;
+    if (entry.second.size() > 1) {
+      prepared.duplicates += entry.second.size() - 1;
+      std::set<Digest> contents;
+      for (const Artifact* copy : entry.second) {
+        if (!contents.insert(copy->digest()).second) {
+          Reason reason;
+          reason.code = ReasonCode::EvidenceDuplicateIdentical;
+          reason.detail = "evidence " + entry.first.to_string() +
+                          " arrived more than once with identical content";
+          prepared.rejected.push_back(std::move(reason));
+        }
+      }
+      if (contents.size() > 1) {
+        // The same identifier with different content is equivocation. No copy is
+        // applied: the federation records the disagreement instead of guessing.
+        ConflictRecord conflict;
+        conflict.grant = ScopeGrant{};
+        conflict.kind = ConflictKind::DuplicateEvidence;
+        for (const Artifact* copy : entry.second) {
+          conflict.claimants.push_back(copy->envelope.issuer.member);
+        }
+        conflict.detail = "evidence " + entry.first.to_string() +
+                          " was presented twice with different content; both copies are quarantined";
+        refuse(ReasonCode::EvidenceDuplicateConflicting, conflict.detail);
+        prepared.conflicts.push_back(std::move(conflict));
+        continue;
+      }
     }
-    const Artifact& artifact = *entry.second;
+    const Artifact& artifact = *entry.second.front();
     if (artifact.envelope.federation != inputs.federation) {
-      Reason reason;
-      reason.code = ReasonCode::FederationIdentityMismatch;
-      reason.detail = "evidence " + artifact.envelope.evidence.to_string() +
-                      " belongs to federation " + artifact.envelope.federation.to_string();
-      prepared.rejected.push_back(std::move(reason));
+      refuse(ReasonCode::FederationIdentityMismatch,
+             "evidence " + artifact.envelope.evidence.to_string() + " belongs to federation " +
+                 artifact.envelope.federation.to_string());
       continue;
     }
     const Status status = artifact.validate(catalog);
     if (!status.ok()) {
-      Reason reason;
-      reason.code = ReasonCode::ArtifactMalformed;
-      reason.detail = "evidence " + artifact.envelope.evidence.to_string() + ": " +
-                      status.to_string();
-      prepared.rejected.push_back(std::move(reason));
+      refuse(ReasonCode::ArtifactMalformed,
+             "evidence " + artifact.envelope.evidence.to_string() + ": " + status.to_string());
       continue;
     }
     prepared.accepted.push_back(artifact);
+    canonicalize_body(prepared.accepted.back().body);
   }
-  std::sort(prepared.accepted.begin(), prepared.accepted.end(),
-            [](const Artifact& a, const Artifact& b) {
-              return a.envelope.evidence < b.envelope.evidence;
-            });
   canonicalize_conflicts(prepared.conflicts);
   return prepared;
 }
@@ -506,18 +589,9 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
   state.conflicts = prepared.conflicts;
   // Why an artefact was refused is part of the federation's observable state:
   // silently dropping evidence is exactly the failure mode this runtime exists
-  // to avoid. The list is bounded so that hostile input cannot grow it without
-  // limit.
-  for (std::size_t i = 0; i < prepared.rejected.size(); ++i) {
-    if (state.global_reasons.size() >= kMaxReasonsPerDecision) {
-      Reason reason;
-      reason.code = ReasonCode::LimitExceeded;
-      reason.detail = "the rejection list was truncated at the configured bound";
-      state.global_reasons.push_back(std::move(reason));
-      break;
-    }
-    state.global_reasons.push_back(prepared.rejected[i]);
-  }
+  // to avoid. The list is bounded below, once it is complete, so that hostile
+  // input cannot grow it without limit.
+  state.global_reasons = prepared.refused;
 
   // ---- federation genesis -------------------------------------------------
   std::vector<const Artifact*> genesis_records;
@@ -539,11 +613,11 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
     for (const Artifact* record : genesis_records) {
       conflict.claimants.push_back(record->envelope.subject);
     }
-    state.conflicts.push_back(std::move(conflict));
     Reason reason;
     reason.code = ReasonCode::ArtifactRejected;
     reason.detail = conflict.detail;
     state.global_reasons.push_back(std::move(reason));
+    state.conflicts.push_back(std::move(conflict));
   }
 
   // ---- policy -------------------------------------------------------------
@@ -585,7 +659,8 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
     // The logical clock is driven by the coordinator's own records only. A
     // member-supplied issue stamp is metadata on the artefact and never moves
     // federation time.
-    if (artifact.body.logical_time.value() > state.logical_time.value()) {
+    if (artifact.envelope.issuer.member.is_nil() &&
+        artifact.body.logical_time.value() > state.logical_time.value()) {
       state.logical_time = artifact.body.logical_time;
     }
   }
@@ -613,15 +688,6 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
     }
   }
   state.reconciling = needs_reconciliation;
-  if (needs_reconciliation) {
-    Reason reason;
-    reason.code = ReasonCode::PartitionReconcilingSuspendsGlobalMutation;
-    reason.detail = "the federation advanced to epoch " +
-                    std::to_string(recovery_epoch.value()) +
-                    " after a partition and is reconciling";
-    state.global_reasons.push_back(std::move(reason));
-  }
-
   // ---- bootstrap members --------------------------------------------------
   std::vector<MemberId> bootstrap_members;
   std::vector<MemberDeclaration> bootstrap_declarations;
@@ -679,6 +745,7 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
     context.catalog = &catalog;
     context.partition = neutral;
     context.reconciling = false;
+    context.activation_record_required = false;
     context.established_members = active_members;
     context.bootstrap_members = bootstrap_members;
     context.bootstrap_declarations = bootstrap_declarations;
@@ -743,7 +810,9 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
         all_reattested = false;
         break;
       }
-      if (!found->second.facts.has_reattestation) {
+      // Its own word from the recovery epoch or later: a re-attestation, or its
+      // admission when it joined after the partition.
+      if (found->second.facts.activation_epoch < recovery_epoch) {
         all_reattested = false;
         break;
       }
@@ -757,6 +826,14 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
       state.global_reasons.push_back(std::move(reason));
     }
   }
+  if (state.reconciling) {
+    Reason reason;
+    reason.code = ReasonCode::PartitionReconcilingSuspendsGlobalMutation;
+    reason.detail = "the federation advanced to epoch " +
+                    std::to_string(recovery_epoch.value()) +
+                    " after a partition and is reconciling";
+    state.global_reasons.push_back(std::move(reason));
+  }
 
   // ---- final per-member derivation ---------------------------------------
   MembershipContext context;
@@ -767,6 +844,7 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
   context.catalog = &catalog;
   context.partition = state.partition;
   context.reconciling = state.reconciling;
+  context.activation_record_required = false;
   context.established_members = active_members;
   context.bootstrap_members = bootstrap_members;
   context.bootstrap_declarations = bootstrap_declarations;
@@ -814,6 +892,10 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
     member_state.admitted_epoch = derivation.facts.admitted_epoch;
     member_state.evidence = derivation.facts.evidence;
     member_state.conflicts = derivation.facts.conflicts;
+    state.conflicts.insert(state.conflicts.end(), derivation.facts.conflicts.begin(),
+                           derivation.facts.conflicts.end());
+    result.rejected.insert(result.rejected.end(), derivation.facts.rejected_records.begin(),
+                           derivation.facts.rejected_records.end());
     member_state.fenced_incarnations = derivation.facts.superseded_incarnations;
     members.push_back(std::move(member_state));
   }
@@ -823,6 +905,11 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
       continue;
     }
     for (const DelegationTerms& terms : member.delegated_terms) {
+      // Only a live delegation can disagree with another one.
+      if (withdrawn_by(member, terms.grant) || expired(terms, state.logical_time) ||
+          policy->scope_delegation_forbidden(terms.grant.scope)) {
+        continue;
+      }
       GrantClaim claim;
       claim.member = member.member;
       claim.terms = terms;
@@ -938,14 +1025,7 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
         member.reasons.push_back(std::move(reason));
         continue;
       }
-      bool withdrawn = false;
-      for (const ScopeGrant& candidate : member.withdrawn_grants) {
-        if (candidate.verb == grant.verb && candidate.scope.covers(grant.scope)) {
-          withdrawn = true;
-          break;
-        }
-      }
-      if (withdrawn) {
+      if (withdrawn_by(member, grant)) {
         withheld.push_back(grant);
         Reason reason;
         reason.code = ReasonCode::DelegationWithdrawn;
@@ -953,7 +1033,7 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
         member.reasons.push_back(std::move(reason));
         continue;
       }
-      if (!terms.not_after.is_zero() && state.logical_time > terms.not_after) {
+      if (expired(terms, state.logical_time)) {
         withheld.push_back(grant);
         Reason reason;
         reason.code = ReasonCode::DelegationExpired;
@@ -1021,6 +1101,7 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
     view.holder_incarnation = lease.holder.incarnation;
     view.holder_generation = lease.holder.generation;
     view.scopes = lease.scopes;
+    canonicalize_grants(view.scopes);
     view.issued_epoch = lease.issued_epoch;
     view.not_after = lease.not_after;
     view.revoked = lease.revoked;
@@ -1028,9 +1109,22 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
         evaluate_lease(lease, state.epoch, inputs.coordinator_incarnation, state.logical_time);
     view.state = evaluation.state;
     view.reason = evaluation.reason;
+    if (view.state == LeaseState::Valid) {
+      // A lease is bound to the constitution digest as well. Generation and
+      // incarnation stand in the view and are compared when it is used.
+      for (const MemberState& member : members) {
+        if (member.member == lease.holder.member &&
+            member.current_identity.generation == lease.holder.generation &&
+            member.current_identity.incarnation == lease.holder.incarnation &&
+            member.current_identity.constitution != lease.holder.constitution) {
+          view.state = LeaseState::HolderMismatch;
+          view.reason = ReasonCode::LeaseHolderMismatch;
+        }
+      }
+    }
     state.leases.push_back(std::move(view));
   }
-  std::sort(state.leases.begin(), state.leases.end());
+  std::sort(state.leases.begin(), state.leases.end(), lease_view_before);
   for (MemberState& member : members) {
     for (const LeaseView& lease : state.leases) {
       if (lease.holder == member.member) {
@@ -1041,7 +1135,7 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
 
   // ---- replay ledger -------------------------------------------------------
   state.replay_ledger = inputs.replay_ledger;
-  std::sort(state.replay_ledger.begin(), state.replay_ledger.end());
+  std::sort(state.replay_ledger.begin(), state.replay_ledger.end(), replay_before);
   state.replay_ledger.erase(
       std::unique(state.replay_ledger.begin(), state.replay_ledger.end()),
       state.replay_ledger.end());
@@ -1071,17 +1165,26 @@ Result<DerivationResult> derive_state(const DerivationInputs& inputs) {
   state.members = std::move(members);
   std::sort(state.members.begin(), state.members.end());
   for (MemberState& member : state.members) {
-    std::sort(member.reasons.begin(), member.reasons.end());
-    member.reasons.erase(std::unique(member.reasons.begin(), member.reasons.end()),
-                         member.reasons.end());
+    member.limit_reached =
+        bound_reasons(member.reasons, "the reason list was truncated at the configured bound");
+    // A decision repeats these parties and adds its own, so they have to fit into
+    // one. Endorsements that did not count go first.
+    constexpr std::size_t kMaxParties = kMaxContributionsPerDecision - 8;
+    if (member.contributing_parties.size() > kMaxParties) {
+      (void)std::stable_partition(
+          member.contributing_parties.begin(), member.contributing_parties.end(),
+          [](const Contribution& party) {
+            return party.identity_current || party.role != ContributionRole::Endorser;
+          });
+      member.contributing_parties.resize(kMaxParties);
+      member.limit_reached = true;
+    }
     canonicalize_conflicts(member.conflicts);
     std::sort(member.fenced_incarnations.begin(), member.fenced_incarnations.end());
     std::sort(member.lease_ids.begin(), member.lease_ids.end());
   }
-  std::sort(state.global_reasons.begin(), state.global_reasons.end());
-  state.global_reasons.erase(
-      std::unique(state.global_reasons.begin(), state.global_reasons.end()),
-      state.global_reasons.end());
+  (void)bound_reasons(state.global_reasons,
+                      "the rejection list was truncated at the configured bound");
   return result;
 }
 

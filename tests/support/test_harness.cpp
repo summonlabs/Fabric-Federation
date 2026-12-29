@@ -21,6 +21,7 @@ std::size_t g_failures = 0;
 struct Options {
   std::string suite_filter;
   std::string test_filter;
+  std::string only_case;
   bool list_only = false;
 };
 
@@ -36,6 +37,10 @@ Options parse_options(int argc, char* argv[]) {
     };
     if (arg == "--list") {
       options.list_only = true;
+      continue;
+    }
+    if (arg == "--case" && i + 1 < argc) {
+      options.only_case = argv[++i];
       continue;
     }
     if (arg == "--seed" && i + 1 < argc) {
@@ -121,7 +126,8 @@ int run_all(int argc, char* argv[]) {
   const Options options = parse_options(argc, argv);
   std::vector<TestCase> selected;
   for (const TestCase& test : registry()) {
-    if (matches(test.suite, options.suite_filter) && matches(test.name, options.test_filter)) {
+    if (matches(test.suite, options.suite_filter) && matches(test.name, options.test_filter) &&
+        (options.only_case.empty() || options.only_case == test.name)) {
       selected.push_back(test);
     }
   }
@@ -131,6 +137,11 @@ int run_all(int argc, char* argv[]) {
       std::printf("%s.%s\n", test.suite.c_str(), test.name.c_str());
     }
     return 0;
+  }
+
+  if (!options.only_case.empty() && selected.empty()) {
+    std::printf("no such case: %s\n", options.only_case.c_str());
+    return 2;
   }
 
   announce_seed();

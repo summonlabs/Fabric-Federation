@@ -211,6 +211,19 @@ class BasicCounter {
   Underlying value_{};
 };
 
+// Detailed identity comparison used by the authority evaluator and by the
+// explanation it produces. Declared before the counters below, whose names two of
+// its values share.
+enum class IdentityMismatch : std::uint8_t {
+  None = 0,
+  Member,
+  Domain,
+  Generation,
+  Incarnation,
+  Constitution,
+  Node,
+};
+
 struct GenerationTag {};
 struct IncarnationTag {};
 struct EpochTag {};

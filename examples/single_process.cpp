@@ -135,22 +135,27 @@ int main() {
     std::fprintf(stderr, "the join sequence did not complete\n");
     return 1;
   }
+  if (sponsored.value().rejected || consented.value().rejected || endorsed.value().rejected) {
+    std::fprintf(stderr, "the coordinator refused a part of the join sequence\n");
+    return 1;
+  }
 
   auto state = coordinator->state();
   if (!state.has_value()) {
     std::fprintf(stderr, "state could not be derived\n");
     return 1;
   }
+  const MemberState* joined = state.value().find(candidate_id);
+  if (joined == nullptr || !lifecycle_holds_federation_authority(joined->lifecycle)) {
+    std::fprintf(stderr, "the candidate did not become a member\n");
+    return 1;
+  }
   std::printf("member lifecycle for the candidate: %s\n",
-              std::string(to_string(
-                              state.value().find(candidate_id) == nullptr
-                                  ? MemberLifecycleState::Absent
-                                  : state.value().find(candidate_id)->lifecycle))
-                  .c_str());
+              std::string(to_string(joined->lifecycle)).c_str());
   std::printf("retained local authority: %s\n",
-              render_grants(state.value().find(candidate_id)->retained_local_authority).c_str());
+              render_grants(joined->retained_local_authority).c_str());
   std::printf("federation authority:     %s\n",
-              render_grants(state.value().find(candidate_id)->federation_authority).c_str());
+              render_grants(joined->federation_authority).c_str());
   std::printf("canonical state digest:   %s\n", coordinator->state_digest().to_hex().c_str());
   std::printf("transport:                %s\n", transport_description().c_str());
 

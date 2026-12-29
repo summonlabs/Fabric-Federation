@@ -3,6 +3,7 @@
 //
 // Authority evaluator tests: the decision matrix, lease binding, replay
 // fencing, conflict containment and the partition rules.
+#include <algorithm>
 #include <memory>
 
 #include "fixture.hpp"

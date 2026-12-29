@@ -135,7 +135,7 @@ struct FederationPolicy {
 [[nodiscard]] FFED_API Status validate_policy(const FederationPolicy& policy);
 
 // The policy shipped with this version. Conservative defaults: two distinct
-// parties, one endorsement, leases required for global-mutation grants,
+// parties, no third-party endorsement, leases required for global-mutation grants,
 // re-consent on generation change, global-mutation suspension on partition.
 [[nodiscard]] FFED_API FederationPolicy default_policy();
 

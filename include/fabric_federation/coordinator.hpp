@@ -20,7 +20,8 @@
 //     connection registry mutex is held,
 //   * shutdown closes the listener, shuts down the sockets owned by worker
 //     threads, then joins them; it never joins a thread while holding either
-//     lock. See docs/concurrency.md for the full audit.
+//     lock. start() and stop() exclude each other with a mutex that no worker
+//     takes. See docs/concurrency.md for the full audit.
 #pragma once
 
 #include <cstdint>
@@ -132,7 +133,9 @@ class FFED_API FederationCoordinator {
   [[nodiscard]] static Result<std::unique_ptr<FederationCoordinator>> create(
       const CoordinatorConfig& config);
 
-  // Opens the listener (when configured) and starts the worker pool.
+  // Opens the listener (when configured) and starts the worker pool. After
+  // stop(), a coordinator with a journal is restarted: it recovers the history
+  // from the file and runs a fresh incarnation.
   [[nodiscard]] Status start();
   // Stops the listener, shuts down the connections owned by the workers, joins
   // every thread, then flushes and closes the journal.
@@ -146,6 +149,8 @@ class FFED_API FederationCoordinator {
   [[nodiscard]] Result<AuthorityDecision> evaluate(const AuthorityRequest& request);
 
   // ---- leases -------------------------------------------------------------
+  // A member holds at most kMaxLeasesPerMember leases. At that bound the oldest
+  // one that can no longer be spent makes room, and is unknown from then on.
   [[nodiscard]] Result<AuthorityLease> issue_lease(const LeaseRequest& request);
   [[nodiscard]] Status revoke_lease(const LeaseId& lease, ReasonCode reason,
                                     std::string_view detail);

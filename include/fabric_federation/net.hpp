@@ -100,7 +100,9 @@ class FFED_API Listener {
   [[nodiscard]] static Result<Listener> bind_loopback(std::uint16_t port, std::size_t backlog);
   [[nodiscard]] Result<Socket> accept();
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
-  [[nodiscard]] bool valid() const noexcept { return handle_ != kInvalidHandle; }
+  [[nodiscard]] bool valid() const noexcept {
+    return handle_.load(std::memory_order_acquire) != kInvalidHandle;
+  }
   // Closes the listening socket. An accept() in progress in another thread
   // returns an error rather than blocking forever, which is how the server
   // shuts down without a timeout.
@@ -110,7 +112,8 @@ class FFED_API Listener {
   static constexpr std::uintptr_t kInvalidHandle = static_cast<std::uintptr_t>(-1);
   void release() noexcept;
 
-  std::uintptr_t handle_ = kInvalidHandle;
+  // Atomic because close() is called while another thread is in accept().
+  std::atomic<std::uintptr_t> handle_{kInvalidHandle};
   std::uint16_t port_ = 0;
 };
 
